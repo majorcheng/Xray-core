@@ -1,5 +1,56 @@
 # 任务清单
 
+## 2026-11-23 跟进上游 `74cbdf46`
+
+- 目标：将官方 `XTLS/Xray-core` `main` 同步到 `74cbdf46d8176cd08ebc4b71384c2f506f3b6156`（`v26.11.9` 之后 28 个提交），保留本地 Champion、observatory 质量反馈、relay 反馈边界、reload、HTTP CONNECT 复用、TLS `allowInsecure`、SplitHTTP XMux 默认、公网明文出站与本地健康检查 HTTP 204 语义，并把已验证结果发布到 `origin/main`。
+- 基线：本地 `main` 与 `origin/main` 均为 `10edb331`；共同基线为 `a4a3dff5b20c2faae567b742c172c7b95e75c083`；相对共同基线本地独有 57 个提交、上游独有 52 个提交。
+- 上游范围：193 个文件（+9586/-3130）。主要变更：Freedom `finalRules` 改名 `firewall` 并新增 `reply`；Block/Blackhole 出站并入 Freedom，`proxy/blackhole` 删除；Freedom `proxyProtocol` 迁到 `proxy-protocol` TCP finalmask；出站避免与内置 DNS 循环依赖；Mux 写入与连接上限调整；Hysteria Brutal 与 quic-go 升级；XMC finalmask（native 帧填充与旧版不兼容）；XDRIVE；TUN WFP 与 IPv6；uTLS 改用 XTLS fork 且默认 `hellochrome_155`；geodata、routing process、HTTPUpgrade、gRPC、XHTTP/3 修复；构建 tag 清理；移除 `XRAY_CONE_DISABLED`；依赖升级（compress v1.20.4 修复 CVE-2026-116591、grpc 1.85.0、x/net 0.62.0、brotli 换为 go-brrr）；`v26.11.9` 版本提交。
+- 兼容性：`finalRules`、Freedom `proxyProtocol`、`blackhole` 出站均保留为弃用写法，启动时打印弃用警告，不阻断旧配置。
+- 隔离目录：`/tmp/xray-core-upstream-sync-20261122-74cbdf46`；同步分支：`sync/upstream-20261122-74cbdf46`；主工作树中用户未提交的 Champion 改动（6 个文件）与未跟踪 `.codegraph/`、`.pi/` 保持原样，未提交。
+- 冲突预判：`git merge-tree --write-tree` 预测 4 处冲突：`app/proxyman/outbound/handler.go`、`infra/conf/blackhole.go` 文本冲突，`proxy/blackhole/blackhole.go`、`proxy/blackhole/blackhole_test.go` 修改/删除冲突；实际一致。
+
+### 合流与兼容处理
+
+- 合并提交：`8c1d834f326d5aab9c85a423876b6af062943c08`，父提交为本地 `10edb331` 和官方 `74cbdf46`。
+- `app/proxyman/outbound/handler.go`：合入上游分支，DNS 来源连接（`session.SkipDNSResolveFromContext`）跳过 `targetStrategy` 解析；ForceIP 解析失败时仍调用 `session.SubmitOutboundDialFailureToOriginator`。本地 relay、质量与 Mux 失败反馈不变；上游 XDRIVE 并发 128 与 `MaxConnection` 1024 自动合入。
+- 本地健康检查迁移：上游删除 `proxy/blackhole`，`infra/conf/blackhole.go` 改为构造 Freedom block 规则的弃用别名。本地把 `response.type = "health"` 映射为 `freedom.Reply{Type: "health"}`；`proxy/freedom/freedom.go` 的 `buildRule` 写入新增的 `http204response`；`infra/conf/freedom.go` 的 `firewall[].reply.type` 同步接受 `"health"`。
+- 部署影响：旧服务端配置 `"protocol": "blackhole"` + `response.type = "health"` 继续返回 HTTP 204，只多一条弃用警告；新配置可改写为 freedom `firewall: [{"action": "block", "reply": {"type": "health"}}]`。
+- 回归测试：`infra/conf/blackhole_test.go` 的 health 用例改为断言 Freedom 配置；新增 `infra/conf/freedom_test.go` `TestFreedomFirewallHealthReply` 与 `proxy/freedom/freedom_test.go` `TestFirewallHealthReply`（读出 204 响应）。
+- 文档：`docs/glossary.md` 本地健康检查条目改为 freedom `firewall[].reply.type = "health"`，并注明 blackhole 写法已弃用；`docs/adr/0001-champion-hybrid-quality.md` 的证据表固定在旧源码基线，本轮不改。
+- 语义复核：`app/metrics/metrics.go` 同时保留上游 `http.Server` 关闭与本地 `champion` debug vars；`infra/conf/xray.go` 保留本地移除的明文出站校验；`proxy/http/server.go`、`transport/internet/splithttp/dialer.go`、`infra/conf/transport_method.go`、Linux sockopt/hub 文件按上游合入；`go.mod`、`go.sum` 与上游一致。
+- 本地补丁逐文件比对：除 blackhole 到 Freedom 的迁移外，相对新基线的本地补丁集与上一轮一致，无丢失。
+
+### 验证记录
+
+环境：Linux amd64、Go 1.27.3；使用 `GOTOOLCHAIN=local`、`-mod=readonly`、`-count=1`。
+
+- `go build ./...` 与 `go test -run '^$' ./...`（全部测试包编译）通过。
+- 冲突相关：`./proxy/freedom ./infra/conf ./app/proxyman/outbound ./app/metrics` 通过。
+- 上游受影响模块：`./common/mux ./proxy/http ./proxy/socks ./proxy/vmess/... ./transport/internet/udp ./transport/internet/httpupgrade ./transport/internet/grpc/... ./transport/internet/splithttp ./transport/internet/reality ./transport/internet/finalmask/... ./transport/internet/hysteria/... ./common/buf ./common/net ./proxy/tun ./proxy/wireguard ./common/protocol/quic ./app/dns/fakedns ./proxy/shadowsocks ./common/geodata/strmatcher ./app/stats/... ./app/policy ./app/log/...` 通过；`./transport/internet/tls -skip '^TestECH'`、`./transport/internet/xdrive -skip '^TestLive'`、`./proxy/masque ./transport/internet/masque/... -skip 'Cloudflare'` 通过。
+- 补齐 `resources/geoip.dat`、`resources/geosite.dat` 后，`./common/geodata ./infra/conf ./app/dns ./features/dns/... ./app/geodata` 通过；`./app/router` 全包排除 4 个基线既有失败用例后通过；资源未提交，随隔离目录删除。
+- `./main ./app/router/command ./common/log ./app/reverse ./core ./proxy/vless/... ./proxy/trojan/... ./proxy/shadowsocks_2022 ./proxy/dns ./transport/internet ./transport/internet/tcp ./transport/internet/websocket ./common/platform/... ./common/lua` 通过。
+- `./testing/scenarios` 31 个场景通过：Commander 5 项、PassiveConnection、Blackhole、Forward、UDPConnection、DomainSniffing、HTTP 6 项、Socks 3 项、VLESS 5 项（含 XTLS Vision、REALITY、BlockDelay）、VMess GCM/UDP/Mux 4 项、VMessClosing、ZeroBuffer、ReverseProxy。
+- race：Champion/router 聚焦用例、`./app/observatory/... ./app/metrics ./app/dispatcher ./common/mux ./common/session ./proxy/freedom ./proxy/wireguard`、`./app/proxyman/outbound -skip '^TestTagsCache$'`、SplitHTTP `TestQUICQuality*` 通过。
+- 交叉编译：`CGO_ENABLED=0` 下 windows/amd64、windows/arm64、darwin/arm64、darwin/amd64、freebsd/amd64、openbsd/amd64、linux/arm64、linux/386、linux/mips64le 的 `go build ./...` 通过；windows `go vet ./proxy/tun ./transport/internet/tcp ./transport/internet/udp` 通过。
+- `infra/vformat -mode check`、`infra/vprotogen -mode check`、`gofmt -l`、`git diff --cached --check` 通过。
+- 主工作树快进后复验（包含用户未提交的 Champion 改动）：`go build ./...`；`./app/router -run 'Test(Champion|BalancingRuleBuildChampion|RouterChampion|ReloadRules|ObservatoryOverlay)'` 普通与 race；`./proxy/freedom ./infra/conf ./app/metrics ./app/observatory/... ./app/proxyman/outbound ./main` 通过。
+
+### 已确认的验证限制
+
+- `./app/router` 全包仍有 4 个基线既有失败用例：`TestRouterScriptBalancerReload`、`TestRouterScriptConcurrentBalancerReload`、`TestSimpleBalancer` 报 `X is not in context.`，`TestLocalOSRule` 报 `this rule has no effective fields`。已在 `10edb331` 基线复现；本轮未修改。
+- `TestTagsCache` 在 race 下报数据竞争：`Manager.AddHandler` 写 `tagsCache`，`Select` 无锁读取。纯上游 `74cbdf46` 同样复现，属上游问题；本轮未修改。
+- `TestECHDial` 依赖外部 Cloudflare ECH，本机报 `tls: server rejected ECH`，已跳过。
+- android/arm64 普通链接报 `github.com/wlynxg/anet: invalid reference to net.zoneCache`，纯上游同样失败；上游发布流程使用 `-ldflags=-checklinkname=0`，加该参数后 `./main` 编译通过。
+- `go vet ./infra/conf` 报上游既有的 `infra/conf/xray.go:644:3: unreachable code`（legacy reverse 移除后的残留）；本轮未修改。
+- 未运行全仓 `go test ./...`、真实 TUN/WFP 设备、Windows/macOS 运行验证、外部 ECH/DNS/XDRIVE 存储或生产部署。
+
+- [x] 刷新上游与 origin，核对分叉、冲突和双方修改交集
+- [x] 在隔离 worktree 合流并解决 4 处冲突，把本地健康检查迁到 Freedom firewall reply
+- [x] 完成上游变更、本地功能、场景测试和跨平台编译验证
+- [x] 提交合流、快进主工作树并推送 `origin/main`
+- [x] 补充同步记录并核验最终远端状态
+- 推送结果：合流提交 `8c1d834f` 已普通推送，`git ls-remote origin refs/heads/main` 与本地一致；本记录提交随后推送并核验。
+
 ## 2026-11-01 跟进上游 `a4a3dff5` / `v26.10.31`
 
 - 目标：将官方 `XTLS/Xray-core` `main` 同步到 `a4a3dff5b20c2faae567b742c172c7b95e75c083`（`v26.10.31`），保留本地 relay 反馈边界、质量快照缓存、reload 退出码、Champion、observatory、TLS `allowInsecure`、SplitHTTP XMux 默认与公网明文出站语义，并把已验证结果发布到 `origin/main`。
