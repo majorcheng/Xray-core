@@ -951,3 +951,38 @@ Git：当前 `main`、`origin/main` 无跟踪分叉，基线 `1e8e0429cfc943f481
 
 - 重新计数后，若现任只有探测证据，首票要等下一次探测（29s 间隔时最多约 29s）。
 - 自定义 observatory 若给出不含单调时钟的证据时间且墙钟回拨，游标会让性能票在整个任期内停到新样本时间追上为止；明确故障的接管不受影响。内置 `QualityStore` 用 `time.Now`，带单调时钟，不受影响。
+
+## 2026-11-15 Champion 冷启动驻留显式首选
+
+- 授权：用户要求按方案 A 实现，并按 W1 处理“首选首个探测偶发失败”（“按照A实现，以及路径2做W1”）。上游 `74cbdf46` 合流后提交并推送到 `origin/main`，未部署。
+- 背景：部署中的首选 RackNerd 首轮探测 415.83ms，另一条 BestVM 373.88ms（首轮普遍约为稳态的 2.1 倍），冷启动据此直接选了 BestVM；稳态后差距只有 10–14%，低于 15% 晋级门槛，首选直到重启都无法回切。原因是冷启动用接近窗口 `max(10ms, 5%)`、稳态用晋级门槛 `max(20ms, 15%)`，首轮抖动直接决定了擂主。
+- 方案 A：显式 preferred 是没有经过验证的擂主时的默认擂主，即首次选择或现任仍是未验证状态时；其他候选仍要按普通晋级门槛、票数和冷却替换它。故障切换、候选消失、代次变化以及未配置 preferred 时行为不变。
+- 方案 W1：首选还没有可用探测结果（从未探测、首次探测失败、样本过期）时继续等待，不再把首个失败当作“已有结果”；累计两次独立失败确认 unavailable 后才按最佳候选起步。
+- 影响：`app/router/strategy_champion_quality.go`、两个测试文件、`docs/champion.md`、ADR 0001 与本计划。不改配置、proto、wire format 与状态字段结构；新增日志理由 `quality_initial_preferred`。
+
+- [x] `reselect` 增加 `coldStart` 参数：首选可用且与最佳候选可靠性同级时驻留首选，理由 `quality_initial_preferred`
+- [x] `qualityCandidates` 的 pending 改为“首选还没有可用探测结果且未确认故障”
+- [x] `pickQuality` 抽出 `qualityPreferred`，区分显式首选与候选顺序兜底，并把 `coldStart` 限定在没有经过验证的擂主时
+- [x] 改写按旧规则写的 5 个测试；新增生产回放、首选降级、故障切换后回切门槛 3 个测试
+- [x] 同步文档与 ADR；格式化与验证
+
+结果：
+
+- 生产回放：首选 415.83ms、另一条 373.88ms 冷启动驻留首选（旧规则选 373.88ms）；随后 8 轮 200ms 对 175ms 不切换。
+- 首次探测失败时继续按 `quality_unverified` 使用首选，拿到可用结果后转为 `quality_initial_preferred`；首选 unavailable、不在观测范围或可靠性更差时按最佳候选起步，理由 `quality_initial_best`。
+- 故障切换后首选恢复不回切：恢复只重新获得资格，仍要按普通晋级凑票。
+- `pickQuality` 由 82 行降到 78 行；`makeChampionQualityCandidate` 84 行，与本次改动无关。
+
+验证记录：
+
+- `gofmt -l app/router/` 无输出；`go vet ./app/router/` 通过；`go run ./infra/vformat/main.go -mode check -pwd ./` 通过；`git diff --check` 通过。
+- `go test -race -count=1 -run 'Champion|BalancingRuleBuildChampion' ./app/router/` 通过。
+- `./app/dispatcher/...`、`./app/observatory/...` 通过。`./app/router/` 仍有既有失败：`TestChinaSites`（缺 `resources/geosite.dat`）、`TestLocalOSRule`、`TestRouterScriptBalancerReload`、`TestSimpleBalancer`（`X is not in context.`）；在 `git archive HEAD` 的干净副本上同样失败，与本次改动无关。
+- 上游 `74cbdf46` 合流后在新基线复验：`go build ./...`、`go vet ./app/router` 通过；`go test ./app/router -run 'Test(Champion|BalancingRuleBuildChampion|RouterChampion|ReloadRules|ObservatoryOverlay)'` 普通与 `-race` 通过。
+
+遗留：
+
+- 明显更差的首选会继续承担新流，直到普通晋级完成：`candidateObservationCount` 8、探测间隔 11s 时约 1.5 分钟，29s 时约 4 分钟（每票需一个新探测样本）。
+- 首选首个探测失败时最多多等一个探测周期，期间新流仍在首选中。
+- 故障切换后首选恢复仍要满足接近窗口或普通晋级才回切，不会因恢复而回到首选。
+- 需要重新编译部署并重启 xray 才生效；未做实网或长时间运行验证。

@@ -268,16 +268,23 @@ func (q *championQualityState) recordWin(tag, kind string, current, candidate ch
 }
 
 // reselect 在没有已验证擂主、擂主故障或代次变化时重新选择，返回决策原因。
-// wait 为真时首选还没有任何探测结果，先按未验证处理，不让先完成探测的其他候选决定首次选择。
-func (q *championQualityState) reselect(tags []string, candidates map[string]championQualityCandidate, best, preferred, oldTag string, failover, wait bool, now time.Time) string {
+// coldStart 为真时首选即默认擂主：还没有经过验证的擂主时，首选只要与最佳候选可靠性相同就先驻留首选，
+// 明显更好的线路仍需按稳态规则凑齐票数与冷却才能晋级，避免首轮探测偏差直接决定擂主。
+// wait 为真时首选还没有可用结果，先按未验证处理，不让先完成探测的其他候选决定首次选择。
+func (q *championQualityState) reselect(tags []string, candidates map[string]championQualityCandidate, best, preferred, oldTag string, failover, coldStart, wait bool, now time.Time) string {
 	if best != "" && !wait {
 		chosen := best
-		if qualityPreferredNear(candidates[preferred], candidates[best]) {
+		if coldStart && candidates[preferred].known && candidates[preferred].rank == candidates[best].rank {
+			chosen = preferred
+		} else if qualityPreferredNear(candidates[preferred], candidates[best]) {
 			chosen = preferred
 		}
 		q.selectTag(chosen, candidates[chosen], now, false)
 		if failover {
 			return "quality_failover"
+		}
+		if chosen != best {
+			return "quality_initial_preferred"
 		}
 		return "quality_initial_best"
 	}
@@ -315,7 +322,8 @@ func qualityChallenger(candidates map[string]championQualityCandidate, best, pre
 }
 
 // qualityCandidates 为全部候选计算质量评分，并按可靠性等级与分数选出最佳候选，分数相同时保留现任。
-// pending 表示首选已在观测范围内、未确认故障，但还没有任何探测结果（成功或失败）。
+// pending 表示首选已在观测范围内、未确认故障，但还没有可用的探测结果：从未探测与首次探测失败同样属于这种情况，
+// 一次偶发失败不足以让其他候选决定首次选择。
 func qualityCandidates(tags []string, outbounds []extension.OutboundQuality, oldTag, preferred string, now time.Time, settings ChampionSettings) (map[string]championQualityCandidate, string, bool) {
 	observed := make(map[string]extension.OutboundQuality, len(outbounds))
 	for _, q := range outbounds {
@@ -337,7 +345,16 @@ func qualityCandidates(tags []string, outbounds []extension.OutboundQuality, old
 		}
 	}
 	p, ok := observed[preferred]
-	return candidates, best, ok && p.Probe.Samples == 0 && p.State != extension.QualityUnavailable && p.State != extension.QualityRecovering
+	return candidates, best, ok && !qualityLatencyKnown(p.Probe, now) && p.State != extension.QualityUnavailable && p.State != extension.QualityRecovering
+}
+
+// qualityPreferred 返回本轮参与比较的首选，以及它是否由配置显式指定。
+// 显式首选不在候选集时退化为候选顺序第一，只用于接近判断，不参与冷启动驻留。
+func qualityPreferred(tags []string, settings ChampionSettings) (string, bool) {
+	if settings.PreferredTag != "" && hasCurrentCandidate(tags, settings.PreferredTag) {
+		return settings.PreferredTag, true
+	}
+	return tags[0], false
 }
 
 func (s *ChampionStrategy) pickQuality(tags []string, snapshot extension.OutboundQualitySnapshot) string {
@@ -375,10 +392,8 @@ func (s *ChampionStrategy) pickQuality(tags []string, snapshot extension.Outboun
 		s.mu.Unlock()
 		return oldTag
 	}
-	preferred := settings.PreferredTag
-	if !hasCurrentCandidate(tags, preferred) {
-		preferred = tags[0]
-	}
+	// 只有显式配置的首选参选时才按首选起步；未配置时首选退化为候选顺序第一，没有业务含义。
+	preferred, explicitPreferred := qualityPreferred(tags, settings)
 	candidates, best, preferredPending := qualityCandidates(tags, snapshot.Outbounds, oldTag, preferred, now, settings)
 	current := candidates[oldTag]
 	if !state.lastEvaluation.IsZero() && now.Sub(state.lastEvaluation) > 2*extension.QualityInterval {
@@ -388,9 +403,11 @@ func (s *ChampionStrategy) pickQuality(tags []string, snapshot extension.Outboun
 	reason, vote := "quality_stable", "none"
 	var decision championQualityState
 	failover := unavailable || oldTag != "" && !exists
+	// 冷启动指还没有经过验证的擂主：首次选择，或现任仍是未验证状态。故障切换、候选消失与代次变化都不算。
+	coldStart := explicitPreferred && !failover && !generationChanged && (oldTag == "" || state.tentative)
 	if oldTag == "" || !exists || unavailable || state.tentative || generationChanged {
-		// 冷启动时首选还没有任何探测结果，继续按未验证使用首选；故障切换与代次变化不等待。
-		reason = state.reselect(tags, candidates, best, preferred, oldTag, failover, preferredPending && !failover && !generationChanged, now)
+		// 首选还没有可用结果时先按未验证使用首选；故障切换与代次变化不等待。
+		reason = state.reselect(tags, candidates, best, preferred, oldTag, failover, coldStart, preferredPending && !failover && !generationChanged, now)
 	} else if !current.known || best == "" {
 		state.resetDuel()
 		reason = "quality_evidence_missing"

@@ -35,13 +35,14 @@ func TestChampionQualityThirdCandidateAndPreferredRecovery(t *testing.T) {
 	s := newQualityChampion()
 	tags := []string{"a", "b", "c"}
 	at := time.Unix(1000, 0)
-	if got := s.pickQuality(tags, championQualitySnapshot(at, 300*time.Millisecond, 100*time.Millisecond, 200*time.Millisecond)); got != "b" {
-		t.Fatalf("initial best=%s", got)
+	// 冷启动首选 a 明显更慢，仍按首选起步；更优的 c 靠普通晋级投票换上。
+	if got := s.pickQuality(tags, championQualitySnapshot(at, 300*time.Millisecond, 100*time.Millisecond, 200*time.Millisecond)); got != "a" {
+		t.Fatalf("initial preferred=%s", got)
 	}
 	withLogCapture(t, func(logs *captureLogHandler) {
 		for step := 1; step <= 6; step++ {
 			snapshot := championQualitySnapshot(at.Add(time.Duration(step)*extension.QualityInterval), 300*time.Millisecond, 100*time.Millisecond, 50*time.Millisecond)
-			want := "b"
+			want := "a"
 			if step == 6 {
 				want = "c"
 			}
@@ -68,17 +69,71 @@ func TestChampionQualityThirdCandidateAndPreferredRecovery(t *testing.T) {
 	}
 }
 
-func TestChampionQualityPreferredCannotBlockQualifiedBest(t *testing.T) {
+// 冷启动首选驻留不能阻挠明显更好的线路：差距超过晋级门槛时普通晋级投票照常换上。
+func TestChampionQualityPreferredColdStartYieldsToQualifiedBest(t *testing.T) {
 	s := newQualityChampion()
 	tags := []string{"a", "b", "c"}
 	at := time.Unix(1000, 0)
-	s.pickQuality(tags, championQualitySnapshot(at, 200*time.Millisecond, 100*time.Millisecond, 200*time.Millisecond))
-	for step := 1; step <= 7; step++ {
-		// a 与 c 接近，但 a 相对现任只好 15ms，不足普通晋级门槛。
-		s.pickQuality(tags, championQualitySnapshot(at.Add(time.Duration(step)*extension.QualityInterval), 85*time.Millisecond, 100*time.Millisecond, 78*time.Millisecond))
+	if got := s.pickQuality(tags, championQualitySnapshot(at, 200*time.Millisecond, 100*time.Millisecond, 200*time.Millisecond)); got != "a" || s.qualityState.reason != "quality_initial_preferred" {
+		t.Fatalf("cold start got %s reason=%s", got, s.qualityState.reason)
 	}
-	if s.qualityState.current != "c" {
-		t.Fatalf("preferred blocked qualified third candidate: %s", s.qualityState.current)
+	for step := 1; step <= 6; step++ {
+		// b 比首选 a 快 100ms，超过 15% 晋级门槛；凑齐票数且冷却结束后换上。
+		want := "a"
+		if step == 6 {
+			want = "b"
+		}
+		if got := s.pickQuality(tags, championQualitySnapshot(at.Add(time.Duration(step)*extension.QualityInterval), 200*time.Millisecond, 100*time.Millisecond, 200*time.Millisecond)); got != want {
+			t.Fatalf("step %d got %s want %s (wins=%d)", step, got, want, s.qualityState.wins)
+		}
+	}
+}
+
+// 复现线上首轮数据：首选 415.83ms、另一条 373.88ms（比值与稳态 200/175 一致），冷启动仍驻留首选。
+func TestChampionQualityColdStartKeepsPreferredOnFirstRoundNoise(t *testing.T) {
+	s := newQualityChampion()
+	tags := []string{"a", "b"}
+	at := time.Unix(1000, 0)
+	if got := s.pickQuality(tags, championQualitySnapshot(at, 415830*time.Microsecond, 373880*time.Microsecond)); got != "a" || s.qualityState.reason != "quality_initial_preferred" {
+		t.Fatalf("first round: got %s reason=%s", got, s.qualityState.reason)
+	}
+	for step := 1; step <= 8; step++ {
+		// 稳态差距 25ms 不到 15% 晋级门槛，首选保持。
+		if got := s.pickQuality(tags, championQualitySnapshot(at.Add(time.Duration(step)*extension.QualityInterval), 200*time.Millisecond, 175*time.Millisecond)); got != "a" {
+			t.Fatalf("steady step %d switched to %s", step, got)
+		}
+	}
+}
+
+// 首选可靠性等级更差时不驻留首选。
+func TestChampionQualityColdStartSkipsDegradedPreferred(t *testing.T) {
+	s := newQualityChampion()
+	tags := []string{"a", "b"}
+	at := time.Unix(1000, 0)
+	snapshot := championQualitySnapshot(at, 100*time.Millisecond, 120*time.Millisecond)
+	snapshot.Outbounds[0].Probe.Failures, snapshot.Outbounds[0].Probe.RecentFailures = 2, 1
+	if got := s.pickQuality(tags, snapshot); got != "b" || s.qualityState.reason != "quality_initial_best" {
+		t.Fatalf("degraded preferred: got %s reason=%s", got, s.qualityState.reason)
+	}
+}
+
+// 故障切换后首选恢复也不直接回切：恢复只重新获得候选资格，仍按稳态门槛决定。
+func TestChampionQualityPreferredRecoveryAfterFailoverWaitsForThreshold(t *testing.T) {
+	s := newQualityChampion()
+	tags := []string{"a", "b"}
+	at := time.Unix(1000, 0)
+	if got := s.pickQuality(tags, championQualitySnapshot(at, 200*time.Millisecond, 175*time.Millisecond)); got != "a" {
+		t.Fatalf("initial=%s", got)
+	}
+	down := championQualitySnapshot(at.Add(extension.QualityInterval), 200*time.Millisecond, 175*time.Millisecond)
+	down.Outbounds[0].State = extension.QualityUnavailable
+	if got := s.pickQuality(tags, down); got != "b" {
+		t.Fatalf("failover=%s", got)
+	}
+	for step := 2; step <= 10; step++ {
+		if got := s.pickQuality(tags, championQualitySnapshot(at.Add(time.Duration(step)*extension.QualityInterval), 200*time.Millisecond, 175*time.Millisecond)); got != "b" {
+			t.Fatalf("recovered preferred reclaimed at step %d: %s", step, got)
+		}
 	}
 }
 
@@ -443,7 +498,7 @@ func TestRouterChampionStatusSnapshot(t *testing.T) {
 	r := &Router{}
 	r.balancers.Store(&balancers)
 	result, ok := r.GetChampionStatus().(map[string]ChampionStatus)
-	if !ok || result["out_us"].Current != "b" || len(result["out_us"].Candidates) != 2 {
+	if !ok || result["out_us"].Current != "a" || len(result["out_us"].Candidates) != 2 {
 		t.Fatalf("unexpected router champion status: %#v", result)
 	}
 }

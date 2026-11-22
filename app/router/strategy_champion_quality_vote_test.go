@@ -134,16 +134,14 @@ func TestChampionQualityColdStartWaitsForPreferred(t *testing.T) {
 	}
 }
 
-// 首选已有失败结果、不在观测范围或已确认故障时，不等待。
+// 首选不在观测范围或已确认故障时，不等待，直接选已知的最佳候选。
 func TestChampionQualityColdStartWithoutPendingPreferred(t *testing.T) {
 	at := time.Unix(1000, 0)
-	failed := pendingPreferredSnapshot(at, 484*time.Millisecond)
-	failed.Outbounds[0].Probe = extension.QualityLatency{Samples: 1, Failures: 1, LastFailed: true, Updated: at, FreshUntil: at.Add(time.Minute)}
 	unobserved := championQualitySnapshot(at, 484*time.Millisecond)
 	unobserved.Outbounds[0].Tag = "b"
 	down := pendingPreferredSnapshot(at, 484*time.Millisecond)
 	down.Outbounds[0].State = extension.QualityUnavailable
-	for name, snapshot := range map[string]extension.OutboundQualitySnapshot{"failed": failed, "unobserved": unobserved, "down": down} {
+	for name, snapshot := range map[string]extension.OutboundQualitySnapshot{"unobserved": unobserved, "down": down} {
 		t.Run(name, func(t *testing.T) {
 			s := newQualityChampion()
 			if got := s.pickQuality([]string{"a", "b"}, snapshot); got != "b" || s.qualityState.reason != "quality_initial_best" {
@@ -153,18 +151,42 @@ func TestChampionQualityColdStartWithoutPendingPreferred(t *testing.T) {
 	}
 }
 
+// 首选首个探测偶发失败时继续等待，不让一次失败决定首次选择；拿到成功结果才结束等待并按首选驻留。
+func TestChampionQualityColdStartRetriesFailedPreferred(t *testing.T) {
+	s := newQualityChampion()
+	tags := []string{"a", "b"}
+	at := time.Unix(1000, 0)
+	failed := pendingPreferredSnapshot(at, 484*time.Millisecond)
+	failed.Outbounds[0].Probe = extension.QualityLatency{Samples: 1, Failures: 1, LastFailed: true, Updated: at, FreshUntil: at.Add(time.Minute)}
+	if got := s.pickQuality(tags, failed); got != "a" || s.qualityState.reason != "quality_unverified" || !s.qualityState.tentative {
+		t.Fatalf("first failure: got %s reason=%s tentative=%v", got, s.qualityState.reason, s.qualityState.tentative)
+	}
+	// 首选恢复结果后按冷启动规则驻留，即使比 b 慢。
+	ready := championQualitySnapshot(at.Add(extension.QualityInterval), 320*time.Millisecond, 300*time.Millisecond)
+	if got := s.pickQuality(tags, ready); got != "a" || s.qualityState.reason != "quality_initial_preferred" || s.qualityState.tentative {
+		t.Fatalf("recovered: got %s reason=%s tentative=%v", got, s.qualityState.reason, s.qualityState.tentative)
+	}
+}
+
 // 现任故障时立即切到已知的最佳候选，不等待首选的首个结果。
 func TestChampionQualityFailoverDoesNotWaitForPreferred(t *testing.T) {
 	s := newQualityChampion()
 	tags := []string{"a", "b", "c"}
 	at := time.Unix(1000, 0)
-	if got := s.pickQuality(tags, championQualitySnapshot(at, 400*time.Millisecond, 200*time.Millisecond, 300*time.Millisecond)); got != "b" {
+	// 冷启动首选 a 驻留；a 确认故障后按最佳候选切到 b。
+	if got := s.pickQuality(tags, championQualitySnapshot(at, 400*time.Millisecond, 200*time.Millisecond, 300*time.Millisecond)); got != "a" {
 		t.Fatalf("initial=%s", got)
 	}
-	next := pendingPreferredSnapshot(at.Add(extension.QualityInterval), 200*time.Millisecond, 300*time.Millisecond)
+	down := championQualitySnapshot(at.Add(extension.QualityInterval), 400*time.Millisecond, 200*time.Millisecond, 300*time.Millisecond)
+	down.Outbounds[0].State = extension.QualityUnavailable
+	if got := s.pickQuality(tags, down); got != "b" || s.qualityState.reason != "quality_failover" {
+		t.Fatalf("failover got %s reason=%s", got, s.qualityState.reason)
+	}
+	// 首选 a 重新进入探测但还没有结果，现任 b 故障时仍立即切到 c。
+	next := pendingPreferredSnapshot(at.Add(2*extension.QualityInterval), 200*time.Millisecond, 300*time.Millisecond)
 	next.Outbounds[1].State = extension.QualityUnavailable
 	if got := s.pickQuality(tags, next); got != "c" || s.qualityState.reason != "quality_failover" {
-		t.Fatalf("failover got %s reason=%s", got, s.qualityState.reason)
+		t.Fatalf("second failover got %s reason=%s", got, s.qualityState.reason)
 	}
 }
 
@@ -219,7 +241,10 @@ func TestChampionQualityRecountDoesNotReuseEvidence(t *testing.T) {
 	s := newQualityChampion()
 	tags := []string{"a", "b", "c"}
 	at := time.Unix(1000, 0)
-	if got := s.pickQuality(tags, championQualitySnapshot(at, 400*time.Millisecond, 200*time.Millisecond, 300*time.Millisecond)); got != "b" {
+	// 首选 a 已确认故障，冷启动直接选最优的 b，后续才能出现 preferred_near 挑战。
+	start := championQualitySnapshot(at, 400*time.Millisecond, 200*time.Millisecond, 300*time.Millisecond)
+	start.Outbounds[0].State = extension.QualityUnavailable
+	if got := s.pickQuality(tags, start); got != "b" {
 		t.Fatalf("initial=%s", got)
 	}
 	// 首选 a 接近现任 b：preferred_near 用 b 在 base 的探测样本计一票。

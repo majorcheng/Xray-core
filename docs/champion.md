@@ -33,7 +33,7 @@ curl -s http://127.0.0.1:11/debug/vars | jq '.champion.out_us'
 - `current`：实际接收新流的当前擂主；`quality_current`：综合质量模型记录的擂主。`shadow` 模式下两者可能不同。
 - `preferred`、`mode`、`state`、`reason`：首选线路、模式、当前可靠性状态和最近一次决策理由。
 - `challenger`、`challenge_kind`、`wins`、`required_wins`、`challenger_wins`、`challenger_required_wins`：正在挑战的线路、普通晋级或 preferred 接近回切、同类挑战的总票数和门槛、当前挑战者自己的票数和门槛（总门槛的一半，向上取整）。
-- `last_evaluation_at`、`last_switch_at`、`challenge_started_at`、`cooldown_remaining_ms`：评估、切换、计票开始时间和剩余冷却；`last_switch_at` 只在擂主、代次或验证状态变化时更新，冷启动等待首选首个结果期间重复选择同一未验证线路时不刷新它，也不重置冷却；`snapshot_epoch/version` 是已用于决策的版本，`quality_snapshot_epoch/version` 是当前底层质量快照版本。
+- `last_evaluation_at`、`last_switch_at`、`challenge_started_at`、`cooldown_remaining_ms`：评估、切换、计票开始时间和剩余冷却；`last_switch_at` 只在擂主、代次或验证状态变化时更新，冷启动等待首选可用结果期间重复选择同一未验证线路时不刷新它，也不重置冷却；`snapshot_epoch/version` 是已用于决策的版本，`quality_snapshot_epoch/version` 是当前底层质量快照版本。
 - `current_evidence_at`、`candidate_evidence_at`、`runtime_evidence_at`：本擂主任期内最近一次探测票所用的现任探测样本时间、当前挑战者最近一次探测票所用的证据时间、最近一次运行时票所用的现任运行时证据时间。下一张探测票需要比前两个时间更新的观测，下一张运行时票需要比第三个时间更新的观测。现任的两个时间在重新累计时保留、换擂主时清空；挑战者的时间随重新累计清空。
 - `candidates[]`：每个候选的 `state`、`known`、`reason`、`reliability_rank`、`score_ms`、`recent_score_ms`、`probe_ms`、`probe_updated`、`transport_rtt_ms`、`transport_rtt_updated`、`loss_sent`、`loss_estimated`、`loss_updated`、`loss_corrected` 和证据时间。
 
@@ -48,7 +48,7 @@ curl -s http://127.0.0.1:11/debug/vars | jq '.champion.out_us'
 
 ### 排名与切换
 
-先排除 `unavailable` / `recovering`，再比较可靠性等级，同级比较分数。所有候选都可挑战当前擂主。无有效 healthcheck 的指标为 `unknown`，不填入 500ms、1ms 或零丢包。冷启动可临时选择未验证线路；首选已在观测范围内、未确认故障，但还没有任何探测结果时，冷启动先按未验证（`quality_unverified`）使用首选，等首选的第一个结果（成功或失败）再做首次选择，避免先完成探测的其他候选抢先成为擂主；故障切换和代次变化不等待。现任只是缺少新观测时保留选择并暂停晋级；全不可用时返回空 tag 交给 fallback。
+先排除 `unavailable` / `recovering`，再比较可靠性等级，同级比较分数。所有候选都可挑战当前擂主。无有效 healthcheck 的指标为 `unknown`，不填入 500ms、1ms 或零丢包。冷启动可临时选择未验证线路；首选已在观测范围内、未确认故障，但还没有可用探测结果时，先按未验证（`quality_unverified`）使用首选，等首选出现可用结果再做首次选择（首个探测失败不算结果，确认故障才放弃），避免先完成探测的其他候选抢先成为擂主；故障切换和代次变化不等待。显式首选已有可用结果、可靠性同级时，首次选择直接驻留首选（`quality_initial_preferred`），其他候选仍要按普通晋级门槛、票数和冷却才替换它；首选不在观测范围、已确认故障或可靠性更差时按综合分选最佳候选（`quality_initial_best`）。现任只是缺少新观测时保留选择并暂停晋级；全不可用时返回空 tag 交给 fallback。
 
 ```text
 P = healthcheck 均值 + healthPingJitterScale × 波动
@@ -77,7 +77,7 @@ preferred 接近回切只计探测票，只要求现任有新的探测样本、�
 
 初值为 `L = 500ms × 权重 × min(1, 判失压力 / 5%)`。5% 是归一化参考，不是判死线；持续 loss 可推动性能切换，单次尖峰恢复后不能继续累计持续劣化票。协议栈负责重发与拥塞控制；Champion 只改变后续新流的选择。
 
-质量日志以 `champion quality` 开头，包含 `balancer`、`mode`、`reason`、旧/新分数、可用性状态、`old_last_failure`、可靠性等级、P/D/F/L 成本、`probe_ms`、`transport_rtt_ms`、`sender=client`、发送/判失计数、修正标记、更新时间、已用证据时间（`current_evidence_at`、`candidate_evidence_at`、`runtime_evidence_at`）、本次票型（`vote`：`none`、`probe`、`runtime` 或 `probe+runtime`）、总票数与门槛（`wins`/`required_wins`）、当前挑战者自身票数与门槛（`challenger_wins`/`challenger_required_wins`）以及冷却。缺失时延或分数打印 `unknown`；旧擂主不在候选集时（例如首次选择），旧擂主字段打印 `none`。时间字段使用不含空格的 RFC3339 毫秒格式，缺失时打印 `none`；`evidence_at` 是选中线路的综合证据时间，与状态接口候选的 `evidence_at` 同源，不是本票所用的观测；三个已用证据时间与状态接口同名字段同源，是本次决策后的值，晋级日志中记录的是被替换现任最后一票所用的观测。`old_last_failure` 是旧擂主最近一次探测失败原因，带引号，线路恢复后不清空，不等于本次决策的 `reason`。日志级别：稳态与观察为 Debug；shadow 中的建议变化为 Info；select 中替换已有擂主为 Warning，首次选择为 Info。切换理由包括 `quality_failover`、`quality_promoted`、`preferred_near`；`shadow` 中的新 tag 是建议结果。评分不依赖日志级别，正常稳态不会逐请求重复打印质量决定。
+质量日志以 `champion quality` 开头，包含 `balancer`、`mode`、`reason`、旧/新分数、可用性状态、`old_last_failure`、可靠性等级、P/D/F/L 成本、`probe_ms`、`transport_rtt_ms`、`sender=client`、发送/判失计数、修正标记、更新时间、已用证据时间（`current_evidence_at`、`candidate_evidence_at`、`runtime_evidence_at`）、本次票型（`vote`：`none`、`probe`、`runtime` 或 `probe+runtime`）、总票数与门槛（`wins`/`required_wins`）、当前挑战者自身票数与门槛（`challenger_wins`/`challenger_required_wins`）以及冷却。缺失时延或分数打印 `unknown`；旧擂主不在候选集时（例如首次选择），旧擂主字段打印 `none`。时间字段使用不含空格的 RFC3339 毫秒格式，缺失时打印 `none`；`evidence_at` 是选中线路的综合证据时间，与状态接口候选的 `evidence_at` 同源，不是本票所用的观测；三个已用证据时间与状态接口同名字段同源，是本次决策后的值，晋级日志中记录的是被替换现任最后一票所用的观测。`old_last_failure` 是旧擂主最近一次探测失败原因，带引号，线路恢复后不清空，不等于本次决策的 `reason`。日志级别：稳态与观察为 Debug；shadow 中的建议变化为 Info；select 中替换已有擂主为 Warning，首次选择为 Info。切换理由包括 `quality_unverified`、`quality_initial_preferred`、`quality_initial_best`、`quality_failover`、`quality_promoted`、`preferred_near`；`shadow` 中的新 tag 是建议结果。评分不依赖日志级别，正常稳态不会逐请求重复打印质量决定。
 
 `qualityMode` 为 `shadow` 或 `select`，但 observatory 不提供质量数据时，启动时记录一次 Warning（`champion quality mode unavailable`，`effective_mode=off`），并按 `off` 运行。
 
