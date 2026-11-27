@@ -297,7 +297,6 @@ Champion 本身只读 observatory 结果，业务成功与失败通过 runtime f
 当前信号种类包括：
 
 - `dial_failure`
-- `mux_failure`
 - `pre_relay_proxy_failure`
 - `dial_success`
 - `relay_success`

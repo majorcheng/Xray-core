@@ -90,11 +90,6 @@ func SubmitOutboundDialFailureToOriginator(ctx context.Context, err error) {
 	submitOutboundFailureSignal(ctx, extension.OutboundSignalDialFailure, err)
 }
 
-// SubmitOutboundMuxFailureToOriginator 上报 mux 建立失败。
-func SubmitOutboundMuxFailureToOriginator(ctx context.Context, err error) {
-	submitOutboundFailureSignal(ctx, extension.OutboundSignalMuxFailure, err)
-}
-
 // SubmitOutboundPreRelayProxyFailureToOriginator 上报进入真实转发前的代理处理失败。
 func SubmitOutboundPreRelayProxyFailureToOriginator(ctx context.Context, err error) {
 	if OutboundRelayEstablished(ctx) {

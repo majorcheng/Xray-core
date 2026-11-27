@@ -101,7 +101,7 @@ func (o *runtimeFeedbackOverlay) applyWithStatus(signal *extension.OutboundSigna
 	state.LastTryTime = now.Unix()
 	state.lastTryUnixNs = now.UnixNano()
 	switch signal.Kind {
-	case extension.OutboundSignalDialFailure, extension.OutboundSignalMuxFailure, extension.OutboundSignalPreRelayProxyFailure:
+	case extension.OutboundSignalDialFailure, extension.OutboundSignalPreRelayProxyFailure:
 		state.FailureStreak++
 		state.SuccessStreak = 0
 		if !state.EverAlive || state.FailureStreak >= runtimeFeedbackDownThreshold {

@@ -23,7 +23,6 @@ type OutboundSignalKind string
 
 const (
 	OutboundSignalDialFailure          OutboundSignalKind = "dial_failure"
-	OutboundSignalMuxFailure           OutboundSignalKind = "mux_failure"
 	OutboundSignalPreRelayProxyFailure OutboundSignalKind = "pre_relay_proxy_failure"
 	OutboundSignalDialSuccess          OutboundSignalKind = "dial_success"
 	OutboundSignalRelaySuccess         OutboundSignalKind = "relay_success"
