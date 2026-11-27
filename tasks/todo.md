@@ -1,5 +1,55 @@
 # 任务清单
 
+## 2026-11-27 跟进上游 `4d0bfb4d`
+
+- 目标：将官方 `XTLS/Xray-core` `main` 同步到 `4d0bfb4d0d543f9efa4efcc5301d715c5c6ec768`（`v26.11.9` 之后 45 个提交，本轮新增 17 个），保留本地 Champion、observatory 质量反馈、relay 反馈边界、reload、HTTP CONNECT 复用、TLS `allowInsecure`、SplitHTTP XMux 默认、公网明文出站、VLESS reverse 用户 forward 能力与本地健康检查 HTTP 204 语义，并把已验证结果发布到 `origin/main`。
+- 基线：本地 `main` 与 `origin/main` 均为 `473e32b8`；共同基线为 `74cbdf46d8176cd08ebc4b71384c2f506f3b6156`；相对共同基线本地独有 60 个提交、上游独有 17 个提交。
+- 上游范围：121 个文件（+4910/-5274）。主要变更：VLESS Multiplex/Reverse 重构（#7364），删除 `common/mux`、`app/reverse` 与 `proxyman.MultiplexingConfig`，Mux 只走 VLESS/VMess 出站的 `settings.multiplex`；XDRIVE 客户端自动启用 Multiplex（并发至少 128），服务端拒绝非 Mux/Rvs 请求；XHTTP 客户端使用 VLESS Multiplex 时只打印警告；VLESS 出站 UDP/443 丢弃改进；Hysteria UDP 转发优化与 quic-go 升级；`common/bytespool`、`common/buf` 池化数组指针；SS2022 修复；DNS 出站 TCP 加锁；WebSocket、XHTTP 服务端改用 `task.Periodic`；TUN 文件整合与 Wintun `guid`；XDNS `alphabet`；`DialSystem` 解析失败打印域名；依赖升级（x/net 0.63.0、blake3 1.5.1）；README、SECURITY.md、CONTRIBUTING.md。
+- 兼容性与部署影响：出站级 `"mux"` 不再生效，启动时打印 `The legacy "mux" setting is ignored.` 警告并改用普通连接，需要 Mux 的 VLESS/VMess 出站须改写为 `settings.multiplex`；顶层 `"reverse"`（旧 bridge/portal）启动报 removed 错误，须改用 VLESS Reverse Proxy。上线前须检查真实配置是否使用这两种写法。
+- 隔离目录：`/tmp/xray-core-upstream-sync-20261127-4d0bfb4d`；同步分支：`sync/upstream-20261127-4d0bfb4d`；主工作树只有未跟踪 `.codegraph/`、`.pi/`，保持原样。
+- 冲突预判：`git merge-tree --write-tree` 预测 5 处冲突：`app/proxyman/outbound/handler.go`、`infra/conf/xray.go`、`proxy/vless/inbound/inbound.go` 文本冲突，`app/reverse/bridge.go` 修改/删除冲突，`app/reverse/bridge_test.go` 被改名检测移到 `proxy/vless/reverse/bridge_test.go` 的位置冲突；实际一致。
+
+### 合流与兼容处理
+
+- 合并提交：`54dff84fcae28689ff5356e584aa58d1171d1214`，父提交为本地 `473e32b8` 和官方 `4d0bfb4d`。
+- `app/proxyman/outbound/handler.go`：采用上游删除出站层 mux/xudp 分支并处理 `DeferWriterClose`；保留质量上报器注入、`newRelayAwareLink` 包装、ForceIP 解析失败的 `SubmitOutboundDialFailureToOriginator` 与 relay 前的 `SubmitOutboundPreRelayProxyFailureToOriginator`。
+- `proxy/vless/inbound/inbound.go`：Rvs 请求改用上游 `PublicEndpoint.Accept`；继续删除 reverse 用户禁止 forward 的检查（既定语义）。原本地 Rvs 嗅探注释块只打日志，已删除。
+- `infra/conf/xray.go`：采用上游 `validateXDrive(ts, ss, pl)` 新签名；继续不恢复 `validateOutboundTransportSecurity`，`infra/conf/vless.go` 同步删除为该校验保存 `Encryption`、`Address` 的两行。
+- `app/reverse/bridge.go`、`bridge_test.go`：接受上游删除。上游 VLESS outbound 构造 reverse 上下文时已写入 `Inbound.Tag`，Multiplex 服务端 `handleStatusNew` 复制该 inbound，本地 BridgeWorker 补 tag 逻辑不再需要。
+- 质量探测迁移：`proxy/vless/multiplex/client.go` 的 `Client.Dispatch` 遇到 `extension.IsFreshQualityProbe(ctx)` 返回未处理，探测改走独立拨号，覆盖 VLESS 与 VMess。原逻辑在 outbound handler 的 mux 分支。XDRIVE 不上报 QUIC 传输事件，不会触发 fresh 探测，无需单独处理。
+- access log 迁移：上游新 `multiplex.Dispatch` 阻塞到子流结束，Multiplex 与 reverse portal 流的 access log 会推迟到连接关闭。已在子流获准后调用 `log.RecordAccessMessageFromContext(ctx)`，`MarkLogged` 防止与 dispatcher 兜底重复记录。
+- 信号清理：删除已无生产者的 `mux_failure`（`OutboundSignalMuxFailure`、`SubmitOutboundMuxFailureToOriginator`、`app/observatory/runtime_feedback.go` 分支、`docs/champion.md` 信号列表）。Multiplex 准入失败经 `Process` 返回，按 `pre_relay_proxy_failure` 处理，反馈效果不变。
+- 回归测试：`proxy/vless/multiplex/client_test.go` 新增 `TestClientFreshQualityProbeBypassesMultiplex`（TCP 与 UDP/443）与 `TestDispatchRecordsAccessLogAfterAdmission`；分别移除对应补丁后，两项均失败。
+- 语义复核：相对新基线的本地补丁集仍为 105 个文件，除移除 `app/reverse` 两个文件、新增 `proxy/vless/multiplex/client.go` 与 `client_test.go` 外，文件列表与上一轮一致；dispatcher 嗅探预算与 access log、`transport/internet/dialer.go` 拨号成功日志自动合并后保留。
+
+### 验证记录
+
+环境：Linux amd64、Go 1.27.3；使用 `GOTOOLCHAIN=local`、`-mod=readonly`、`-count=1`。
+
+- `go build ./...` 与 `go test -run '^$' ./...`（全部测试包编译）通过。
+- 冲突与迁移相关：`./proxy/vless/... ./proxy/vmess/... ./infra/conf/... ./app/dispatcher ./app/observatory/... ./app/metrics ./proxy/freedom ./app/proxyman/outbound ./common/log` 通过；`./common/session`、`./features/extension` 无测试文件，随全量编译通过。
+- 上游受影响的 40 个测试包通过；`./transport/internet/tls` 的 `TestECHDial` 依赖外部 Cloudflare ECH，跳过后通过。
+- 补齐 `resources/geoip.dat`、`resources/geosite.dat` 后，`./common/geodata ./app/dns ./features/dns/... ./app/geodata` 通过；`./app/router` 全包排除 4 个基线既有失败用例后通过；资源未提交，随隔离目录删除。`./app/dns` 的 `TestTCPLocalNameServerWithCache` 依赖外网 `8.8.8.8`，首轮缓存比对抖动，复跑 2 次通过。
+- `./testing/scenarios` 72 个顶层测试全部通过（含 ReverseProxy、VMess GCM Mux/MuxUDP）；加入 access log 补丁后复跑 `TestReverseProxy`、`TestVless*` 6 项、`TestVMessGCMMux`、`TestVMessGCMMuxUDP` 通过。
+- race：Champion/router 聚焦用例、`./app/observatory/... ./app/metrics ./app/dispatcher ./proxy/freedom ./proxy/vless/... ./proxy/vmess/... ./common/log`、`./app/proxyman/outbound -skip '^TestTagsCache$'`、SplitHTTP `TestQUICQuality*` 通过。
+- 交叉编译：`CGO_ENABLED=0` 下 windows/amd64、windows/arm64、darwin/arm64、darwin/amd64、freebsd/amd64、openbsd/amd64、linux/arm64、linux/386、linux/mips64le 的 `go build ./...` 通过。
+- `infra/vformat -mode check`、`infra/vprotogen -mode check`、`gofmt -l`、`git diff --cached --check` 通过。
+- 主工作树快进后复验：`go build ./...`；`go test -run '^$' ./...`；`./proxy/vless/... ./proxy/vmess/... ./infra/conf/... ./app/observatory/... ./app/dispatcher` 通过；`./app/proxyman/outbound -race -skip '^TestTagsCache$'` 通过。
+
+### 已确认的验证限制
+
+- `./app/router` 全包仍有 4 个基线既有失败用例：`TestRouterScriptBalancerReload`、`TestRouterScriptConcurrentBalancerReload`、`TestSimpleBalancer` 报 `X is not in context.`，`TestLocalOSRule` 报 `this rule has no effective fields`；本轮未修改。
+- `TestTagsCache` 在 race 下的数据竞争属上游问题，本轮跳过。
+- `go vet`：上一轮记录的 `infra/conf/xray.go:644:3: unreachable code` 随上游清理消失。`proxy/vmess/encoding/commands.go:33:2`、`:67:2` 的 unreachable code 为上游既有（该文件与上游无差异）；`app/observatory/runtime_feedback.go:281:12`、`:283:8` 复制含 `protoimpl.MessageState` 的 proto 值（copylocks）为本地既有问题；`app/router/command/command.go:169` 的 cancel 警告为既有。以上均在 `473e32b8` 基线复现，本轮未修改。
+- 本轮未编译 android/arm64；未运行全仓 `go test ./...`、真实 TUN/WFP 设备、Windows/macOS 运行验证、外部 ECH/DNS/XDRIVE 存储或生产部署。
+
+- [x] 刷新上游与 origin，核对分叉、冲突和双方修改交集
+- [x] 在隔离 worktree 合流并解决 5 处冲突，把质量探测绕过与 access log 时机迁到 VLESS Multiplex
+- [x] 完成上游变更、本地功能、场景测试和跨平台编译验证
+- [x] 提交合流、快进主工作树并推送 `origin/main`
+- [x] 补充同步记录并核验最终远端状态
+- 推送结果：合流提交 `54dff84f` 已普通推送，`git ls-remote origin refs/heads/main` 与本地一致；本记录提交随后推送并核验。
+
 ## 2026-11-23 跟进上游 `74cbdf46`
 
 - 目标：将官方 `XTLS/Xray-core` `main` 同步到 `74cbdf46d8176cd08ebc4b71384c2f506f3b6156`（`v26.11.9` 之后 28 个提交），保留本地 Champion、observatory 质量反馈、relay 反馈边界、reload、HTTP CONNECT 复用、TLS `allowInsecure`、SplitHTTP XMux 默认、公网明文出站与本地健康检查 HTTP 204 语义，并把已验证结果发布到 `origin/main`。
