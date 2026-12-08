@@ -74,6 +74,14 @@
 - 处理：脚本转换后 `/tmp/xray-confd-new` 测试通过，备份到 `/etc/xray/conf.d.bak-20261208-1830`，覆盖两文件并重启。
 - 验证：`active (running)`、`NRestarts=0`；`xray api bi out_default` 显示 `out_aws_jp` 为当前节点，两出站 observatory 均 `alive`；`curl -x http://127.0.0.1:8080 https://www.gstatic.com/generate_204` 返回 204，tproxy 流量恢复。
 
+### 部署跟进：10.1.0.6
+
+- 目标机 `root@10.1.0.6`（主机名 `DexSrv06`）用 `721322c-dirty` 启动失败，唯一 nested 出站是 `33_outbound_aliyun.json` 的 `out_aliyun_dexnet`（vless，`172.30.62.122:4443`）。
+- 转换后保留 `vnext[0]."#address": "8.141.10.187"` 注释键，提升为 `settings` 下同名字段；备份 `/etc/xray/conf.d.bak-20261208-1831`。
+- 验证：`active (running)`、`NRestarts=0`；`out_aliyun_dexnet` observatory `alive`；日志显示 `fakedns-tproxy-in` 与 `sniproxy-http` 流量均走该出站（delay 14）。
+- 该机无 balancer；`21_inbond_http` 是 `dokodemo-door` 的 SNI 代理（监听 80），不能用 `curl -x` 当 HTTP 代理测试。
+- 回查前六台的备份，发现 `172.16.0.1`、`172.16.2.1` 的 `out_aws_jp` 丢了 `vnext[0]."_address"` 备注，已补回 live 配置并通过 `xray run -test`。
+
 ## 2026-11-27 跟进上游 `4d0bfb4d`
 
 - 目标：将官方 `XTLS/Xray-core` `main` 同步到 `4d0bfb4d0d543f9efa4efcc5301d715c5c6ec768`（`v26.11.9` 之后 45 个提交，本轮新增 17 个），保留本地 Champion、observatory 质量反馈、relay 反馈边界、reload、HTTP CONNECT 复用、TLS `allowInsecure`、SplitHTTP XMux 默认、公网明文出站、VLESS reverse 用户 forward 能力与本地健康检查 HTTP 204 语义，并把已验证结果发布到 `origin/main`。
