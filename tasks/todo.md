@@ -82,6 +82,13 @@
 - 该机无 balancer；`21_inbond_http` 是 `dokodemo-door` 的 SNI 代理（监听 80），不能用 `curl -x` 当 HTTP 代理测试。
 - 回查前六台的备份，发现 `172.16.0.1`、`172.16.2.1` 的 `out_aws_jp` 丢了 `vnext[0]."_address"` 备注，已补回 live 配置并通过 `xray run -test`。
 
+### 部署跟进：172.16.0.33
+
+- 目标机 `root@172.16.0.33`（主机名 `D-THUCN`）用 `721322c-dirty` 启动失败，唯一 nested 出站是 `31_outbound_cic.json` 的 `out_cic`（vless `172.16.0.1:1026`）。
+- 转换时保留 `#address: 2402:f000:1:405:166:111:5:220`，备份 `/etc/xray/conf.d.bak-20261208-1835`。
+- 验证：`active (running)`、`NRestarts=0`；observatory `out_cic` 为 `alive`。`curl -x http://127.0.0.1:8080 https://www.gstatic.com/generate_204` 返回 204，但该请求按 CN CIDR 分流走了 `direct`，不能作为 `out_cic` 的验证证据。
+- 入站：`http-in` 0.0.0.0:8080、`haproxy` 127.0.0.1:512、`socks-in` 1088。
+
 ## 2026-11-27 跟进上游 `4d0bfb4d`
 
 - 目标：将官方 `XTLS/Xray-core` `main` 同步到 `4d0bfb4d0d543f9efa4efcc5301d715c5c6ec768`（`v26.11.9` 之后 45 个提交，本轮新增 17 个），保留本地 Champion、observatory 质量反馈、relay 反馈边界、reload、HTTP CONNECT 复用、TLS `allowInsecure`、SplitHTTP XMux 默认、公网明文出站、VLESS reverse 用户 forward 能力与本地健康检查 HTTP 204 语义，并把已验证结果发布到 `origin/main`。
