@@ -51,6 +51,14 @@
 - 改写内容：`vnext[0].address/port` 提升为 `address/port`，`users[0].id/encryption` 提升为 `id/encryption`；`#flow`、`#encryption` 注释键原样保留。
 - 验证：`systemctl is-active xray` 为 `active`；`curl -x http://127.0.0.1:8080 https://www.gstatic.com/generate_204` 返回 204（`out_aws_hk`，delay 144）；`xray api bi --server=127.0.0.1:10085 out_default` 正常列出候选；observatory 对 `probe.thu.cn` 探测正常。
 
+### 部署跟进：172.16.0.231
+
+- 目标机 `root@172.16.0.231`（主机名 `AliceHK`）用 `721322c-dirty` 启动失败：`failed to build outbound config with tag out_us_comet > ... VLESS: "address" is not set`。
+- 6 个分片文件中仅 `34_outbound_us_comet_tail`、`36_outbound_jp_aws_tail` 仍用 nested `vnext`；`31_out_usque_tail` 是 masque，已是 flat `settings.address/port`。
+- 处理：用脚本把 `vnext[0].address/port/id/encryption` 提升到 `settings` 顶层，`/tmp/xray-confd-new` 下 `xray run -test` 通过后备份到 `/etc/xray/conf.d.bak-20261208-1825`，覆盖两文件并重启。
+- 验证：`systemctl` 为 `active (running)`，`NRestarts=0`；`xray api bi out_v4` 正常列出 `out_jp_aws`、`out_us_comet`；healthcheck 流量正常进入。
+- 遗留：`out_us_comet`（`2602:ffc8:1:1::7:1443`）健康检查超时，直接 TCP 连接被拒绝，属节点侧故障，与本轮配置无关；balancer `out_v4` 继续使用存活节点。
+
 ## 2026-11-27 跟进上游 `4d0bfb4d`
 
 - 目标：将官方 `XTLS/Xray-core` `main` 同步到 `4d0bfb4d0d543f9efa4efcc5301d715c5c6ec768`（`v26.11.9` 之后 45 个提交，本轮新增 17 个），保留本地 Champion、observatory 质量反馈、relay 反馈边界、reload、HTTP CONNECT 复用、TLS `allowInsecure`、SplitHTTP XMux 默认、公网明文出站、VLESS reverse 用户 forward 能力与本地健康检查 HTTP 204 语义，并把已验证结果发布到 `origin/main`。
