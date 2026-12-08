@@ -4,6 +4,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apernet/quic-go/http3"
+	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/features/extension"
 	"github.com/xtls/xray-core/features/outbound"
 )
@@ -235,5 +237,34 @@ func TestObserverNewProbeClearsOldFailureStreak(t *testing.T) {
 	result = observer.snapshotObservationStatusLocked()
 	if !result[0].Alive {
 		t.Fatal("expected fresh failure streak to restart after newer probe")
+	}
+}
+
+func TestObserverBusinessFailureIgnoresGracefulH3Close(t *testing.T) {
+	observer := newMonitoredObserver()
+	observer.status = []*OutboundStatus{{OutboundTag: "proxy-a", Alive: true, Delay: 20, LastSeenTime: 10, LastTryTime: 10}}
+	cause := errors.New("proxy/vless/outbound: failed to transfer request payload").Base(&http3.Error{ErrorCode: http3.ErrCodeNoError})
+	for i := 0; i < runtimeFeedbackDownThreshold; i++ {
+		observer.ReportOutboundSignal(&extension.OutboundSignal{OutboundTag: "proxy-a", Kind: extension.OutboundSignalPreRelayProxyFailure, Reason: cause.Error(), Cause: cause})
+	}
+	if state := observer.overlay.statusByTag["proxy-a"]; state != nil {
+		t.Fatalf("expected graceful h3 close to leave no overlay state, got %+v", state)
+	}
+	result := observer.snapshotObservationStatusLocked()
+	if len(result) != 1 || !result[0].Alive {
+		t.Fatalf("expected graceful h3 close to keep outbound alive, got %+v", result)
+	}
+}
+
+func TestObserverBusinessFailureCountsH3FrameError(t *testing.T) {
+	observer := newMonitoredObserver()
+	observer.status = []*OutboundStatus{{OutboundTag: "proxy-a", Alive: true, Delay: 20, LastSeenTime: 10, LastTryTime: 10}}
+	cause := errors.New("proxy/vless/outbound: failed to transfer request payload").Base(&http3.Error{Remote: true, ErrorCode: http3.ErrCodeFrameUnexpected})
+	for i := 0; i < runtimeFeedbackDownThreshold; i++ {
+		observer.ReportOutboundSignal(&extension.OutboundSignal{OutboundTag: "proxy-a", Kind: extension.OutboundSignalPreRelayProxyFailure, Reason: cause.Error(), Cause: cause})
+	}
+	result := observer.snapshotObservationStatusLocked()
+	if len(result) != 1 || result[0].Alive {
+		t.Fatalf("expected real h3 error to mark outbound dead, got %+v", result)
 	}
 }

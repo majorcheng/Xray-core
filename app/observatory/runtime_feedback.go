@@ -1,9 +1,12 @@
 package observatory
 
 import (
+	"errors"
 	"slices"
 	"time"
 
+	"github.com/apernet/quic-go"
+	"github.com/apernet/quic-go/http3"
 	"github.com/xtls/xray-core/features/extension"
 )
 
@@ -42,6 +45,42 @@ func newRuntimeFeedbackOverlay() *runtimeFeedbackOverlay {
 
 func NewRuntimeFeedbackOverlayBridge() *RuntimeFeedbackOverlayBridge {
 	return &RuntimeFeedbackOverlayBridge{overlay: newRuntimeFeedbackOverlay()}
+}
+
+// isGracefulQUICClose 判断错误是否为本端或上游的 QUIC/h3 优雅关闭。
+// 0 与 0x100（H3_NO_ERROR）只表示该连接按协议正常结束，不构成线路故障证据。
+func isGracefulQUICClose(err error) bool {
+	if err == nil {
+		return false
+	}
+	var h3Error *http3.Error
+	if errors.As(err, &h3Error) {
+		return isGracefulQUICCode(uint64(h3Error.ErrorCode))
+	}
+	var applicationError *quic.ApplicationError
+	if errors.As(err, &applicationError) {
+		return isGracefulQUICCode(uint64(applicationError.ErrorCode))
+	}
+	var streamError *quic.StreamError
+	if errors.As(err, &streamError) {
+		return isGracefulQUICCode(uint64(streamError.ErrorCode))
+	}
+	return false
+}
+
+func isGracefulQUICCode(code uint64) bool {
+	return code == 0 || code == uint64(http3.ErrCodeNoError)
+}
+
+// isGracefulCloseFailure 判断失败信号是否只是入站流的优雅关闭。
+// vless 出站读取客户端 UDP 流时可能拿到 h3 的 0x100：那是入站收流结束，不是出站线路故障。
+func isGracefulCloseFailure(signal *extension.OutboundSignal) bool {
+	switch signal.Kind {
+	case extension.OutboundSignalDialFailure, extension.OutboundSignalPreRelayProxyFailure:
+		return isGracefulQUICClose(signal.Cause)
+	default:
+		return false
+	}
 }
 
 func (b *RuntimeFeedbackOverlayBridge) Apply(signal *extension.OutboundSignal) {
@@ -87,6 +126,9 @@ func (o *runtimeFeedbackOverlay) apply(signal *extension.OutboundSignal) {
 
 func (o *runtimeFeedbackOverlay) applyWithStatus(signal *extension.OutboundSignal, base *OutboundStatus, baseTimestamp int64) {
 	if signal == nil || signal.OutboundTag == "" {
+		return
+	}
+	if isGracefulCloseFailure(signal) {
 		return
 	}
 	state, found := o.statusByTag[signal.OutboundTag]

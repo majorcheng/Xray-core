@@ -34,6 +34,8 @@ type OutboundSignal struct {
 	Kind        OutboundSignalKind
 	Reason      string
 	DelayMs     int64
+	// Cause 保留产生失败信号的原始错误，供 observatory 区分线路故障与本端优雅关闭。
+	Cause error
 }
 
 // OutboundSignalReporter 是 observatory 的可选扩展接口。

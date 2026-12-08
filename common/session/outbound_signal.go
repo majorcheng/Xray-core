@@ -82,6 +82,7 @@ func submitOutboundFailureSignal(ctx context.Context, kind extension.OutboundSig
 	SubmitOutboundSignalToOriginator(ctx, &extension.OutboundSignal{
 		Kind:   kind,
 		Reason: err.Error(),
+		Cause:  err,
 	})
 }
 

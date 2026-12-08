@@ -306,6 +306,8 @@ Champion 本身只读 observatory 结果，业务成功与失败通过 runtime f
 - `common/session/outbound_signal.go`
 - `app/dispatcher/outbound_feedback.go`
 
+失败信号带 `Cause` 字段保存原始错误。`app/observatory/runtime_feedback.go::isGracefulCloseFailure` 在 overlay 之前拦掉 QUIC/h3 的优雅关闭：错误码 0 与 0x100（`H3_NO_ERROR`）只表示该连接按协议正常结束，不累加失败 streak。典型场景是 vless 出站读取客户端 XUDP 流时拿到入站侧的 0x100：那是入站收流结束，不是出站线路故障。`transport/internet/splithttp/quality.go::quicQualityFailure` 对拨号侧使用同一判定。
+
 ### 6.2 当前恢复与失败门槛
 
 当前门槛定义在 `app/observatory/runtime_feedback.go`：
