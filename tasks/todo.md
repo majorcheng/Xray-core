@@ -1,5 +1,49 @@
 # 任务清单
 
+## 2026-12-08 跟进上游 `a352b780`
+
+- 目标：将官方 `XTLS/Xray-core` `main` 同步到 `a352b7807651abd31eb14f02306c0b2a1314d010`（`v26.11.9` 之后再 10 个提交），保留本地 Champion、observatory 质量反馈、relay 反馈边界、reload、HTTP CONNECT 复用、TLS `allowInsecure`、SplitHTTP XMux 默认、公网明文出站、VLESS reverse 用户 forward 能力与本地健康检查 HTTP 204 语义。
+- 基线：本地 `main` 与 `origin/main` 均为 `c56b106c`；共同基线 `4d0bfb4d`；合流前本地独有 63 个提交、上游独有 10 个提交。
+- 上游范围：54 个文件（+4347/-1119）。主要变更：XMC finalmask 改为 Vanilla 26.3 登录版本表、20 Hz 数据整形并修复两处加密问题（breaking）；所有代理出站移除 legacy nested 配置格式（`vnext`/`servers`）；HTTPUpgrade 修复数据丢失；Linux `process` 规则改用 netlink；uTLS 在外部 ALPN 仅 `http/1.1` 时裁剪 ALPS；TLS `curvePreferences` 改为动态映射；TLS Client Hello 不完整时返回 `ErrProtoNeedMoreData`；XDNS finalmask 服务端校验分片上传长度；依赖升级 miekg/dns 1.1.74、blake3 1.5.3。
+- 兼容性与部署影响：出站配置只接受 flat 写法，`settings.vnext`、`settings.servers` 不再解析。本机部署配置使用 flat `address/port/id`，预计不受影响，但未在目标机核对。XMC 旧配置需按 26.3 版本表重配。
+- 隔离目录：`/tmp/xray-core-upstream-sync-20261208-a352b780`；同步分支：`sync/upstream-20261208-a352b780`；主工作树只有未跟踪 `.codegraph/`、`.pi/`，保持原样。
+- 冲突预判：`git merge-tree --write-tree` 预测 2 处冲突：`infra/conf/vless.go`、`infra/conf/xray.go`；实际一致。
+
+### 合流与兼容处理
+
+- 合并提交：`006b0688`，父提交为本地 `c56b106c` 与官方 `a352b780`。
+- `infra/conf/vless.go`：采用上游重写的 `Build()`；本地此前为 `validateOutboundTransportSecurity` 保存 `Encryption`、`Address` 的三行改动随 nested 分支一起消失，不再需要。
+- `infra/conf/xray.go`：保留本地删除 `validateOutboundTransportSecurity` 与其调用点，继续允许 VLESS/Trojan 公网明文出站；上游对该函数的单行修改不保留。
+- `infra/conf/xray_test.go`：`TestOutboundWithoutTransportSecurity` 删除 `vnext`、`servers` 用例，保留 flat 格式，验证明文出站仍能构建且不强制传输加密。
+- 其余交集文件 `transport/internet/tls/config.go`、`infra/conf/transport_test.go` 自动合并，本地 `allowInsecure` 语义与测试保留。
+- 相对新基线的本地补丁集为 104 个文件（+11380/-392），比上一轮少 `infra/conf/vless.go`（已与上游一致）。
+
+### 验证记录
+
+环境：Linux amd64、Go 1.27.3；使用 `GOTOOLCHAIN=local`、`-mod=readonly`、`-count=1`。
+
+- `go build ./...` 与 `go test -run '^$' ./...`（全部测试包编译）通过。
+- 格式与生成：`gofmt -l` 无输出；`infra/vformat -mode check`、`infra/vprotogen -mode check` 通过。
+- 上游受影响包：`./common/net/... ./common/protocol/... ./common/reflect ./infra/conf ./main/commands/all/tls ./transport/internet/...` 通过；`./transport/internet/tls` 的 `TestECHDial` 依赖外部 Cloudflare ECH，跳过该用例后通过。
+- 本地定制包：`./app/dispatcher ./app/observatory/... ./app/metrics ./app/router/... ./proxy/vless/... ./proxy/vmess/... ./proxy/freedom ./app/proxyman/outbound ./common/log` 通过（`./app/router` 跳过 5 个基线失败用例）。
+- 场景测试：`./testing/scenarios` 全量通过（258.8s）。
+- race：`./app/router` 的 Champion 聚焦用例、`./app/observatory/... ./app/metrics ./app/dispatcher ./proxy/vless/... ./common/log`、`./app/proxyman/outbound -skip '^TestTagsCache$'` 通过。
+- 交叉编译：`CGO_ENABLED=0` 下 windows/amd64、windows/arm64、darwin/arm64、linux/arm64、linux/386、freebsd/amd64、openbsd/amd64 的 `go build ./...` 通过。
+
+### 已确认的验证限制
+
+- `./app/router` 仍有 5 个基线既有失败用例：`TestChinaSites`（缺 `resources/geosite.dat`）、`TestLocalOSRule`、`TestRouterScriptBalancerReload`、`TestRouterScriptConcurrentBalancerReload`、`TestSimpleBalancer`；本轮未修改。
+- `go vet ./transport/internet/finalmask` 报 `tcp_test.go:30: call to (*testing.T).Fatal from a non-test goroutine`，在 `c56b106c` 基线复现，属上游既有。
+- 未核对目标机部署配置，未编译 android/arm64，未运行真实 TUN/WFP、Windows/macOS 运行验证与生产部署。
+
+- [x] 刷新上游，核对分叉与冲突
+- [x] 隔离 worktree 合流并解决 2 处冲突
+- [x] 调整 legacy nested 格式相关本地测试
+- [x] 完成构建、上游/本地包、场景、race 与交叉编译验证
+- [x] 合流提交并快进主工作树
+- [x] 推送 `origin/main` 并核验远端
+- 推送结果：合流提交 `006b0688` 已普通推送，`git ls-remote origin refs/heads/main` 与本地一致；本记录提交随后推送并核验。
+
 ## 2026-11-27 跟进上游 `4d0bfb4d`
 
 - 目标：将官方 `XTLS/Xray-core` `main` 同步到 `4d0bfb4d0d543f9efa4efcc5301d715c5c6ec768`（`v26.11.9` 之后 45 个提交，本轮新增 17 个），保留本地 Champion、observatory 质量反馈、relay 反馈边界、reload、HTTP CONNECT 复用、TLS `allowInsecure`、SplitHTTP XMux 默认、公网明文出站、VLESS reverse 用户 forward 能力与本地健康检查 HTTP 204 语义，并把已验证结果发布到 `origin/main`。
