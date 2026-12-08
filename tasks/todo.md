@@ -59,6 +59,14 @@
 - 验证：`systemctl` 为 `active (running)`，`NRestarts=0`；`xray api bi out_v4` 正常列出 `out_jp_aws`、`out_us_comet`；healthcheck 流量正常进入。
 - 遗留：`out_us_comet`（`2602:ffc8:1:1::7:1443`）健康检查超时，直接 TCP 连接被拒绝，属节点侧故障，与本轮配置无关；balancer `out_v4` 继续使用存活节点。
 
+### 部署跟进：172.16.0.251/252/253
+
+- 三机均为 `721322c-dirty`、服务 `failed`；只有 `32_oubound_https_tail.json` 仍用 nested 写法，且是 HTTP 出站的 `servers` 数组。
+- 与 VLESS 不同，HTTP 出站的 flat 字段是 `address`、`port`、`headers`，`servers[0].headers` 直接提升到 `settings` 顶层；无认证用户项。
+- 处理：脚本转换后用 `xray run -test -confdir` 验证，备份并重启；备份目录 `251/252` 为 `/etc/xray/conf.d.bak-20261208-1828`，`253` 为 `/etc/xray/conf.d.bak-20261208-1829`。
+- 验证：三机均为 `active (running)`、`NRestarts=0`；两枚 `out_hb_https_*` 出站的 observatory 状态均为 `alive`，目标 TCP 均可达。
+- 该组配置文件 `24_inbound_socks5.json.none` 本来就不加载；`253` 另有 `21_inbond_http_253.json` 入站。
+
 ## 2026-11-27 跟进上游 `4d0bfb4d`
 
 - 目标：将官方 `XTLS/Xray-core` `main` 同步到 `4d0bfb4d0d543f9efa4efcc5301d715c5c6ec768`（`v26.11.9` 之后 45 个提交，本轮新增 17 个），保留本地 Champion、observatory 质量反馈、relay 反馈边界、reload、HTTP CONNECT 复用、TLS `allowInsecure`、SplitHTTP XMux 默认、公网明文出站、VLESS reverse 用户 forward 能力与本地健康检查 HTTP 204 语义，并把已验证结果发布到 `origin/main`。
