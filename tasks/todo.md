@@ -5,7 +5,7 @@
 - 目标：将官方 `XTLS/Xray-core` `main` 同步到 `a352b7807651abd31eb14f02306c0b2a1314d010`（`v26.11.9` 之后再 10 个提交），保留本地 Champion、observatory 质量反馈、relay 反馈边界、reload、HTTP CONNECT 复用、TLS `allowInsecure`、SplitHTTP XMux 默认、公网明文出站、VLESS reverse 用户 forward 能力与本地健康检查 HTTP 204 语义。
 - 基线：本地 `main` 与 `origin/main` 均为 `c56b106c`；共同基线 `4d0bfb4d`；合流前本地独有 63 个提交、上游独有 10 个提交。
 - 上游范围：54 个文件（+4347/-1119）。主要变更：XMC finalmask 改为 Vanilla 26.3 登录版本表、20 Hz 数据整形并修复两处加密问题（breaking）；所有代理出站移除 legacy nested 配置格式（`vnext`/`servers`）；HTTPUpgrade 修复数据丢失；Linux `process` 规则改用 netlink；uTLS 在外部 ALPN 仅 `http/1.1` 时裁剪 ALPS；TLS `curvePreferences` 改为动态映射；TLS Client Hello 不完整时返回 `ErrProtoNeedMoreData`；XDNS finalmask 服务端校验分片上传长度；依赖升级 miekg/dns 1.1.74、blake3 1.5.3。
-- 兼容性与部署影响：出站配置只接受 flat 写法，`settings.vnext`、`settings.servers` 不再解析。本机部署配置使用 flat `address/port/id`，预计不受影响，但未在目标机核对。XMC 旧配置需按 26.3 版本表重配。
+- 兼容性与部署影响：出站配置只接受 flat 写法，`settings.vnext`、`settings.servers` 不再解析。目标机实际仍使用 nested `vnext`，新二进制首次启动失败，已改写（见下方部署跟进）。XMC 旧配置需按 26.3 版本表重配。
 - 隔离目录：`/tmp/xray-core-upstream-sync-20261208-a352b780`；同步分支：`sync/upstream-20261208-a352b780`；主工作树只有未跟踪 `.codegraph/`、`.pi/`，保持原样。
 - 冲突预判：`git merge-tree --write-tree` 预测 2 处冲突：`infra/conf/vless.go`、`infra/conf/xray.go`；实际一致。
 
@@ -43,6 +43,13 @@
 - [x] 合流提交并快进主工作树
 - [x] 推送 `origin/main` 并核验远端
 - 推送结果：合流提交 `006b0688` 已普通推送，`git ls-remote origin refs/heads/main` 与本地一致；本记录提交随后推送并核验。
+
+### 部署跟进
+
+- 目标机 `root@172.16.0.1`（主机名 `CIC`）在 18:00 换上 `9219cbb-dirty` 后启动失败：6 个出站仍使用 nested `vnext`（`31_outbound_rndc02_tail`、`32_outbound_bestvm_tail`、`33_outbound_alicehk`、`35_outbound_comet_chi_tail`、`36_outbound_aws_jp_tail`、`37_outbound_aws_hk_tail`），报 `VLESS: "address" is not set`。
+- 处理：先在 `/tmp/xray-confd-test` 改写并用 `xray run -test` 验证，再备份原目录到 `/etc/xray/conf.d.bak-20261208-1820`，覆盖 6 个文件；`xray run -test -confdir /etc/xray/conf.d` 通过后重启服务。`03_dns.json` 的 `servers` 是 DNS 配置，不需要改。
+- 改写内容：`vnext[0].address/port` 提升为 `address/port`，`users[0].id/encryption` 提升为 `id/encryption`；`#flow`、`#encryption` 注释键原样保留。
+- 验证：`systemctl is-active xray` 为 `active`；`curl -x http://127.0.0.1:8080 https://www.gstatic.com/generate_204` 返回 204（`out_aws_hk`，delay 144）；`xray api bi --server=127.0.0.1:10085 out_default` 正常列出候选；observatory 对 `probe.thu.cn` 探测正常。
 
 ## 2026-11-27 跟进上游 `4d0bfb4d`
 
