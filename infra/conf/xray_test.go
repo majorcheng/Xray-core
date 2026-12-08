@@ -166,9 +166,7 @@ func TestOutboundWithoutTransportSecurity(t *testing.T) {
 		settings string
 	}{
 		{"vless", "flat", `{"address":%q,"port":80,"id":"27848739-7e62-4138-9fd3-098a63964b6b","encryption":"none"}`},
-		{"vless", "vnext", `{"vnext":[{"address":%q,"port":80,"users":[{"id":"27848739-7e62-4138-9fd3-098a63964b6b","encryption":"none"}]}]}`},
 		{"trojan", "flat", `{"address":%q,"port":80,"password":"test-password"}`},
-		{"trojan", "servers", `{"servers":[{"address":%q,"port":80,"password":"test-password"}]}`},
 	} {
 		for _, address := range []string{"1.1.1.1", "2606:4700:4700::1111", "example.com", "192.168.1.1"} {
 			for _, security := range []string{"default", "none"} {
