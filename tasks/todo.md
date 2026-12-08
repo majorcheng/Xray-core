@@ -67,6 +67,13 @@
 - 验证：三机均为 `active (running)`、`NRestarts=0`；两枚 `out_hb_https_*` 出站的 observatory 状态均为 `alive`，目标 TCP 均可达。
 - 该组配置文件 `24_inbound_socks5.json.none` 本来就不加载；`253` 另有 `21_inbond_http_253.json` 入站。
 
+### 部署跟进：172.16.2.1
+
+- 目标机 `root@172.16.2.1`（主机名 `E-THUCN`）用 `721322c-dirty` 启动失败：`failed to build outbound config with tag out_aws_jp > ... VLESS: "address" is not set`。
+- `35_outbound_us_dedirock`、`36_outbound_aws_jp` 仍用 nested `vnext`；`33_outbound_alicehk_tail.json.none` 与 `23_inbond_xhttp.json.none` 本来就不加载。
+- 处理：脚本转换后 `/tmp/xray-confd-new` 测试通过，备份到 `/etc/xray/conf.d.bak-20261208-1830`，覆盖两文件并重启。
+- 验证：`active (running)`、`NRestarts=0`；`xray api bi out_default` 显示 `out_aws_jp` 为当前节点，两出站 observatory 均 `alive`；`curl -x http://127.0.0.1:8080 https://www.gstatic.com/generate_204` 返回 204，tproxy 流量恢复。
+
 ## 2026-11-27 跟进上游 `4d0bfb4d`
 
 - 目标：将官方 `XTLS/Xray-core` `main` 同步到 `4d0bfb4d0d543f9efa4efcc5301d715c5c6ec768`（`v26.11.9` 之后 45 个提交，本轮新增 17 个），保留本地 Champion、observatory 质量反馈、relay 反馈边界、reload、HTTP CONNECT 复用、TLS `allowInsecure`、SplitHTTP XMux 默认、公网明文出站、VLESS reverse 用户 forward 能力与本地健康检查 HTTP 204 语义，并把已验证结果发布到 `origin/main`。
