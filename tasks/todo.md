@@ -89,6 +89,12 @@
 - 验证：`active (running)`、`NRestarts=0`；observatory `out_cic` 为 `alive`。`curl -x http://127.0.0.1:8080 https://www.gstatic.com/generate_204` 返回 204，但该请求按 CN CIDR 分流走了 `direct`，不能作为 `out_cic` 的验证证据。
 - 入站：`http-in` 0.0.0.0:8080、`haproxy` 127.0.0.1:512、`socks-in` 1088。
 
+### 部署跟进：172.16.0.3
+
+- 目标机 `root@172.16.0.3`（主机名 `TXTHU`）用 `721322c-dirty` 启动失败，唯一 nested 出站是 `31_outbound_cic.json` 的 `out_cic`（vless `[2402:f000:1:405:166:111:5:220]:3443`）。
+- 无注释键丢失；备份 `/etc/xray/conf.d.bak-20261208-1835`，覆盖后重启。
+- 验证：`active (running)`、`NRestarts=0`；observatory `out_cic` 为 `alive` 且为 balancer 当前节点；日志显示 `haproxy` 真实流量走 `out_cic`（delay 22）。`curl -x http://127.0.0.1:8080` 同样被 CN CIDR 分流到 `direct`，不能作为该出站证据。
+
 ## 2026-11-27 跟进上游 `4d0bfb4d`
 
 - 目标：将官方 `XTLS/Xray-core` `main` 同步到 `4d0bfb4d0d543f9efa4efcc5301d715c5c6ec768`（`v26.11.9` 之后 45 个提交，本轮新增 17 个），保留本地 Champion、observatory 质量反馈、relay 反馈边界、reload、HTTP CONNECT 复用、TLS `allowInsecure`、SplitHTTP XMux 默认、公网明文出站、VLESS reverse 用户 forward 能力与本地健康检查 HTTP 204 语义，并把已验证结果发布到 `origin/main`。
