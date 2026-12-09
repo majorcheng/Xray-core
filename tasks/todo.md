@@ -1,5 +1,49 @@
 # 任务清单
 
+## 2026-12-09 跟进上游 `61fc41d2`
+
+- 目标：将官方 `XTLS/Xray-core` `main` 同步到 `61fc41d27e4ec44d742e16100791be4884024f11`（`v26.11.9` 之后 8 个提交），保留本地 Champion、observatory 质量反馈、relay 反馈边界、reload、HTTP CONNECT 复用、TLS `allowInsecure`、SplitHTTP XMux 默认、公网明文出站、VLESS reverse 用户 forward 能力与本地健康检查 HTTP 204 语义。
+- 基线：本地 `main` 与 `origin/main` 均为 `c0d6471c`；共同基线 `a352b780`；合流前本地独有 72 个提交、上游独有 8 个提交。
+- 上游范围：88 个文件（+1217/-2001）。主要变更：对已移除的 legacy nested `vnext` / `servers` 出站写法返回明确错误（#7599）；修复 `Address` 为空等配置 panic（#7564）；移除用户或 inbound 后关闭对应连接，validator 改用 TypedSyncMap 并在删用户时取消上下文（#7545）；XHTTP 服务端拒绝活跃会话上的重复 GET（#7579）；WebSocket 客户端 `delayDialConn` 修复延迟拨号与竞态（#7535）；Hysteria 修复 uint8 分片计数截断 panic（#7591）；`ActivityTimer.SetTimeout` 丢弃过期活动（#7519）；DNS nameserver 与 WireGuard 服务端修复；场景测试并行化并引入 gotestsum 工具依赖（#7594）。
+- 兼容性与部署影响：本轮没有新的配置 breaking change。出站仍只接受 flat 写法，但旧 nested 写法现在得到明确错误；`Address` 为空改为按 AnyIP 构建并消除 panic。部署机无需改配置，也未做部署验证。
+- 隔离目录：`/tmp/xray-core-upstream-sync-20261209-61fc41d2`；同步分支：`sync/upstream-20261209-61fc41d2`；主工作树只有未跟踪 `.codegraph/`、`.pi/`，保持原样。
+- 冲突预判：`git merge-tree --write-tree` 预测 2 处冲突：`infra/conf/xray.go`、`proxy/vless/inbound/inbound.go`；实际一致。
+
+### 合流与兼容处理
+
+- 合并提交：`eb1874d0`，父提交为本地 `c0d6471c` 与官方 `61fc41d2`。
+- `infra/conf/xray.go`：保留本地删除 `requiresTransportSecurity` / `validateOutboundTransportSecurity` 及调用点，继续允许 VLESS/Trojan 公网明文出站；上游把参数改成 `*Address` 的两行修改不保留。
+- `proxy/vless/inbound/inbound.go`：接受上游 `ContextWithParents(ctx, account.Ctx)` 与 `defer cancel()`，用于移除用户时关闭连接；继续删除 reverse 用户禁止 forward 的检查（既定语义）。
+- 自动合并：`proxy/freedom/freedom.go` 同时保留本地 `health` HTTP 204 响应与上游 `TypedSyncMap` 指针改法；`infra/conf/transport_method.go` 同时保留上游 `scMaxEachPostBytes` 校验与本地 SplitHTTP XMux 默认值。
+- 相对新基线的本地补丁集为 104 个文件（+11475/-392），文件数与上一轮相同。
+
+### 验证记录
+
+环境：Linux amd64、Go 1.27.3；使用 `GOTOOLCHAIN=local`、`-mod=readonly`、`-count=1`。
+
+- `go build ./...` 与 `go test -run '^$' ./...`（全部测试包编译）通过。
+- 格式与生成：`gofmt -l` 无输出；`infra/vformat -mode check`、`infra/vprotogen -mode check` 通过。
+- 上游受影响包：`./app/dns ./app/proxyman/inbound ./common/ctx ./common/protocol ./common/signal ./common/utils ./core ./infra/conf ./proxy/freedom ./proxy/hysteria/... ./proxy/masque ./proxy/shadowsocks ./proxy/shadowsocks_2022 ./proxy/trojan ./proxy/vless/... ./proxy/vmess/... ./proxy/wireguard ./testing/servers/udp ./transport/internet/kcp ./transport/internet/splithttp ./transport/internet/tls ./transport/internet/websocket ./transport/internet/xdrive` 通过（ECH/Live/Cloudflare 外部用例按基线跳过）。
+- 本地定制包：`./app/dispatcher ./app/observatory/... ./app/metrics ./app/router/... ./proxy/vless/... ./proxy/vmess/... ./proxy/freedom ./app/proxyman/outbound ./common/log ./main ./transport/internet/tls` 通过，`./app/router` 仍有一个基线失败用例（见下方限制）。
+- 场景测试：`./testing/scenarios` 82 个用例全量通过（7.6s，上游并行化后耗时从约 258s 降到此值）。
+- race：`./app/router` 的 Champion 聚焦用例、`./app/observatory/... ./app/metrics ./app/dispatcher ./proxy/vless/... ./common/log`、`./app/proxyman/outbound -skip '^TestTagsCache$'` 通过。
+- 交叉编译：`CGO_ENABLED=0` 下 windows/amd64、windows/arm64、darwin/arm64、linux/arm64、linux/386、freebsd/amd64、openbsd/amd64 的 `go build ./...` 通过。
+
+### 已确认的验证限制
+
+- `resources/geoip.dat`、`resources/geosite.dat` 不在仓库内。本轮从 `Loyalsoldier/v2ray-rules-dat` releases 下载到隔离 worktree 后，`TestDNSScriptGeoIPFallback` 与 geodata 相关用例通过；缺文件时该用例在基线同样失败。
+- `./app/router` 的 `TestRouterScriptBalancerReload` 在基线 `c0d6471c` 同样 panic（`core.MustFromContext` 报 `X is not in context`），不是本轮回归。
+- `TestTagsCache` 在 race 下的数据竞争属上游既有问题，本轮跳过。
+- `go vet` 仅剩基线既有告警：`proxy/vmess/encoding/commands.go` 的 unreachable code，`transport/internet/splithttp`、`transport/internet/xdrive`、`proxy/masque` 的 copylocks，以及 `transport/internet/finalmask/tcp_test.go:30` 的非测试 goroutine 调用；本轮未修改。
+- 未编译 android/arm64，未运行真实 TUN/WFP、Windows/macOS 运行验证与生产部署。
+
+- [x] 刷新上游，核对分叉与冲突
+- [x] 隔离 worktree 合流并解决 2 处冲突
+- [x] 完成构建、上游/本地包、场景、race 与交叉编译验证
+- [x] 合流提交并快进主工作树
+- [x] 推送 `origin/main` 并核验远端
+- 推送结果：合流提交 `eb1874d0` 已普通推送，`git ls-remote origin refs/heads/main` 与本地一致；本记录提交随后推送并核验。
+
 ## 2026-12-08 跟进上游 `a352b780`
 
 - 目标：将官方 `XTLS/Xray-core` `main` 同步到 `a352b7807651abd31eb14f02306c0b2a1314d010`（`v26.11.9` 之后再 10 个提交），保留本地 Champion、observatory 质量反馈、relay 反馈边界、reload、HTTP CONNECT 复用、TLS `allowInsecure`、SplitHTTP XMux 默认、公网明文出站、VLESS reverse 用户 forward 能力与本地健康检查 HTTP 204 语义。
