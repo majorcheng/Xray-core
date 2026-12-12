@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/observatory"
+	"github.com/xtls/xray-core/app/observatory/extension"
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/common/serial"
-	"github.com/xtls/xray-core/features/extension"
-	"github.com/xtls/xray-core/features/outbound"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -419,7 +419,7 @@ func TestChampionQualityModesAndProto(t *testing.T) {
 			if err = proto.Unmarshal(data, decoded); err != nil {
 				t.Fatal(err)
 			}
-			balancer, err := (&BalancingRule{Strategy: "champion", StrategySettings: serial.ToTypedMessage(decoded)}).Build(nil, nil)
+			balancer, err := (&BalancingRule{Strategy: "champion", StrategySettings: serial.ToTypedMessage(decoded)}).Build(context.Background(), nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -443,7 +443,7 @@ func TestChampionQualityModesAndProto(t *testing.T) {
 			}
 		})
 	}
-	if _, err := (&BalancingRule{Strategy: "champion", StrategySettings: serial.ToTypedMessage(&StrategyChampionConfig{QualityMode: "typo"})}).Build(nil, nil); err == nil {
+	if _, err := (&BalancingRule{Strategy: "champion", StrategySettings: serial.ToTypedMessage(&StrategyChampionConfig{QualityMode: "typo"})}).Build(context.Background(), nil, nil); err == nil {
 		t.Fatal("invalid protobuf mode accepted")
 	}
 }

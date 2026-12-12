@@ -3,7 +3,7 @@ package session
 import (
 	"context"
 
-	"github.com/xtls/xray-core/features/extension"
+	"github.com/xtls/xray-core/app/observatory/extension"
 )
 
 type outboundSignalContextKey struct{}

@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xtls/xray-core/features/extension"
+	"github.com/xtls/xray-core/app/observatory/extension"
 )
 
 const (

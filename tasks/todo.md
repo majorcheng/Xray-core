@@ -1175,3 +1175,33 @@ Git：当前 `main`、`origin/main` 无跟踪分叉，基线 `1e8e0429cfc943f481
 - 首选首个探测失败时最多多等一个探测周期，期间新流仍在首选中。
 - 故障切换后首选恢复仍要满足接近窗口或普通晋级才回切，不会因恢复而回到首选。
 - 需要重新编译部署并重启 xray 才生效；未做实网或长时间运行验证。
+
+## 2026-12-12 上游 ea4ba94d 合流（features 移除、VLESS Multiplex 改名、XDRIVE 重构）
+
+- 授权：用户要求“分析上游的更新，维护我们自己的repo，先给方案”，review 方案后指示“review 方案，并执行”。
+- 上游范围：merge-base `61fc41d2` → tip `ea4ba94d`，含 `78275015`（删除 features 目录、pipe/link 移入 common）、`7a229698`（VLESS Multiplex `(xudp)Concurrency` 改名 `(xudp)MaxInnerConns`，新增 `(xudp)MaxReuseTimes`，默认 1024，XDRIVE 无限）、`c932fd8f`（XDRIVE 选择性确认等优化，breaking）、`ea4ba94d`（QUIC HTTP/3 暂时关闭 ChromeParrot）。
+- 方案：一次性合并上游 tip，不按提交分段。理由：`proxy/vless/multiplex/client.go` 同时被架构迁移和字段改名改动，分段合并要解两次同一冲突。冲突 13 处，与合流预演一致。
+- 影响：329 个文件，+6805/−13825；删除 `features/`，新增 `app/observatory/extension/`（signal 与 quality 契约）与 `core/reload.go`；删除 XDRIVE 单测 4 个文件约 1400 行（上游行为）。
+
+- [x] `features/*` 迁移：`features/routing/session`→`app/router/session`、`features/routing`→`app/routing`、`features/stats`→`app/stats`、`features/outbound`→`app/outbound`、`features/policy`→`app/policy`、`features/dns`→`app/dns/types`（包名仍是 `dns`）、`features/extension`→`app/observatory/extension`、`transport/pipe`→`common/pipe`、`transport.Link`→`buf.Link`（30 个文件）
+- [x] 自注册改显式注入：observatory/burst `New` 去 error，`router.Init` 增加 observer，`dispatcher.Init` 增加 observer，`commander.Dependencies` 承接 router/stats/observer
+- [x] 本地扩展点改显式依赖：Champion `InjectContext`→`attachObservatory(obs observatory.Observatory)`（传 nil 时退化为轮询，与旧 `OptionalFeatures` 一致）；observatory/burst 用 `ohm.Select` 取代 `HandlerSelector` 断言；outbound handler 从 `proxy.Dependencies.Observatory` 取质量接口；metrics 直接持有 `*router.Router`
+- [x] 解导入环 `core → app/router/command → core`：reload 所需的配置解析改为 `commander.Dependencies.LoadRoutingConfig` 钩子，`core.LoadConfig` 的调用与 router 段提取挪到 `core/reload.go`
+- [x] 保留本地行为：champion 冷启动与质量选择、observatory 运行时反馈覆盖、relay 失败边界、fresh quality probe 旁路、reload 命令、访问日志耗时、`allowInsecure`、SplitHTTP XMux、VLESS reverse
+- [x] VLESS 旧字段：保持上游“旧 `mux` 整体忽略”的语义，并在检测到 `concurrency`/`xudpConcurrency` 时追加改名提示日志；不静默接受旧字段
+- [x] 迁移测试到新 API：`BalancingRule.Build(ctx, ohm, observer)`、`NewRoutingServer(router, stats, loadConfig)`、`vless.Multiplex{MaxInnerConns, XudpMaxInnerConns}`、观测器测试去掉 `Type()`；`reload_test.go` 随 `extractRoutingConfig` 移入 `core/`
+
+结果：
+
+- `go build ./...` 通过；全部测试包编译通过。
+- `go vet ./...` 与基线逐条比对：无新增告警；基线 3 条 XDRIVE lock-copy 告警随上游删除文件消失。
+- `go run ./infra/vformat -mode check`、`go run ./infra/vprotogen -mode check` 通过。
+- `go test ./...`：仅剩基线既有失败——`app/dns` `TestDNSScriptGeoIPFallback`（缺 `resources/geoip.dat`）、`app/router` `TestChinaSites`（缺 `resources/geosite.dat`）、`common/geodata` 4 项（同上）、`transport/internet/tls`（本地证书依赖）；在 `9201fc69` 主工作树逐项复现。
+- `go test -race` 通过：`./app/dispatcher/`、`./app/observatory/...`、`./app/router/command/`、`./proxy/vless/multiplex/`、`./app/proxyman/outbound/`、`./app/router -run 'TestChampion|TestObservatory|TestBalanc|TestRouterScript|TestRouting'`。
+
+遗留：
+
+- XDRIVE 无真实 Google Drive、S3 后端可用，未做端到端与跨版本兼容验证；发布前需补。
+- 上游删除了 XDRIVE 绝大多数单测，回归覆盖变薄；建议后续补 fork 侧最小回归（选择性确认乱序、watchdog、session/body 释放）。
+- 旧 `mux.concurrency` 只是告警不报错，已部署配置会静默变成“Multiplex 未启用”，升级时需要人工核对配置。
+- VLESS Multiplex 与 XDRIVE 的默认值变化（`MaxReuseTimes` 默认 1024、XDRIVE 65535）会改变连接复用行为，需要实网观察。

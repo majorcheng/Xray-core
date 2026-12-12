@@ -5,9 +5,9 @@ import (
 	"time"
 
 	"github.com/apernet/quic-go/http3"
+	"github.com/xtls/xray-core/app/observatory/extension"
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/features/extension"
-	"github.com/xtls/xray-core/features/outbound"
 )
 
 type staticOutboundSelector struct {

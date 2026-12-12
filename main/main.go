@@ -4,8 +4,8 @@ import (
 	"flag"
 	"os"
 
+	"github.com/xtls/xray-core/main/commands/all"
 	"github.com/xtls/xray-core/main/commands/base"
-	_ "github.com/xtls/xray-core/main/distro/all"
 )
 
 func main() {
@@ -20,6 +20,7 @@ func main() {
 		},
 		base.RootCommand.Commands...,
 	)
+	base.RootCommand.Commands = append(base.RootCommand.Commands, all.Commands...)
 	base.Execute()
 }
 

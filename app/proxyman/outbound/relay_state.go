@@ -6,7 +6,6 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
 )
 
 // relayAwareWriter 在首个成功写回客户端的数据上标记请求已经进入真实转发阶段。
@@ -34,11 +33,11 @@ func (w *relayAwareWriter) Interrupt() {
 }
 
 // newRelayAwareLink 用轻量包装捕获首个成功下行写入，供业务成功恢复 observatory 状态。
-func newRelayAwareLink(ctx context.Context, link *transport.Link) *transport.Link {
+func newRelayAwareLink(ctx context.Context, link *buf.Link) *buf.Link {
 	if link == nil {
 		return nil
 	}
-	return &transport.Link{
+	return &buf.Link{
 		Reader: link.Reader,
 		Writer: &relayAwareWriter{ctx: ctx, writer: link.Writer},
 	}

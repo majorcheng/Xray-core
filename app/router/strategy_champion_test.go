@@ -11,7 +11,6 @@ import (
 	"github.com/xtls/xray-core/app/observatory"
 	clog "github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/serial"
-	"github.com/xtls/xray-core/features/extension"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -25,10 +24,6 @@ func (s *staticObservatory) Start() error {
 
 func (s *staticObservatory) Close() error {
 	return nil
-}
-
-func (s *staticObservatory) Type() interface{} {
-	return extension.ObservatoryType()
 }
 
 func (s *staticObservatory) GetObservation(context.Context) (proto.Message, error) {
@@ -405,7 +400,7 @@ func TestBalancingRuleBuildChampion(t *testing.T) {
 		Strategy:         "champion",
 		OutboundSelector: []string{"a"},
 	}
-	balancer, err := rule.Build(nil, nil)
+	balancer, err := rule.Build(context.Background(), nil, nil)
 	if err != nil {
 		t.Fatalf("unexpected build error: %v", err)
 	}
@@ -426,7 +421,7 @@ func TestBalancingRuleBuildChampionSettings(t *testing.T) {
 			PreferredTag:              "b",
 		}),
 	}
-	balancer, err := rule.Build(nil, nil)
+	balancer, err := rule.Build(context.Background(), nil, nil)
 	if err != nil {
 		t.Fatalf("unexpected build error: %v", err)
 	}
@@ -459,7 +454,7 @@ func TestBalancingRuleBuildChampionPartialSettingsKeepDefaults(t *testing.T) {
 			CandidateObservationCount: 5,
 		}),
 	}
-	balancer, err := rule.Build(nil, nil)
+	balancer, err := rule.Build(context.Background(), nil, nil)
 	if err != nil {
 		t.Fatalf("unexpected build error: %v", err)
 	}

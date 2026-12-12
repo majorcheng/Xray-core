@@ -4,8 +4,9 @@ import (
 	"context"
 	"sync"
 
+	"github.com/xtls/xray-core/app/observatory"
+	"github.com/xtls/xray-core/app/observatory/extension"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/extension"
 )
 
 // outboundSignalReporter 抽象 observatory 的运行时事件上报能力。
@@ -23,7 +24,7 @@ type outboundDispatchTracker struct {
 }
 
 // newOutboundDispatchContext 为普通业务请求挂接 outbound 运行时事件 tracker。
-func newOutboundDispatchContext(ctx context.Context, observatory extension.Observatory, outboundTag string) context.Context {
+func newOutboundDispatchContext(ctx context.Context, observatory observatory.Observatory, outboundTag string) context.Context {
 	reporter, ok := observatory.(outboundSignalReporter)
 	if !ok || outboundTag == "" {
 		return ctx

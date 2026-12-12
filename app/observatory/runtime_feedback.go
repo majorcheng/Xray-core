@@ -7,7 +7,7 @@ import (
 
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
-	"github.com/xtls/xray-core/features/extension"
+	"github.com/xtls/xray-core/app/observatory/extension"
 )
 
 const deadDelayMs int64 = 99999999

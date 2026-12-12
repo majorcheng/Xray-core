@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/xtls/xray-core/app/observatory/extension"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/extension"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -14,9 +14,8 @@ type captureObservatory struct {
 	signals []*extension.OutboundSignal
 }
 
-func (c *captureObservatory) Start() error      { return nil }
-func (c *captureObservatory) Close() error      { return nil }
-func (c *captureObservatory) Type() interface{} { return extension.ObservatoryType() }
+func (c *captureObservatory) Start() error { return nil }
+func (c *captureObservatory) Close() error { return nil }
 
 func (c *captureObservatory) GetObservation(context.Context) (proto.Message, error) { return nil, nil }
 

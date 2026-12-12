@@ -4,10 +4,10 @@ import (
 	"context"
 	"reflect"
 
+	"github.com/xtls/xray-core/app/observatory/extension"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
-	"github.com/xtls/xray-core/features/extension"
 	"github.com/xtls/xray-core/transport/internet/finalmask"
 )
 

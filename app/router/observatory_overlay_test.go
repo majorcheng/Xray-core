@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/xtls/xray-core/app/observatory"
-	"github.com/xtls/xray-core/features/extension"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -13,9 +12,8 @@ type mutableObservatory struct {
 	status []*observatory.OutboundStatus
 }
 
-func (m *mutableObservatory) Start() error      { return nil }
-func (m *mutableObservatory) Close() error      { return nil }
-func (m *mutableObservatory) Type() interface{} { return extension.ObservatoryType() }
+func (m *mutableObservatory) Start() error { return nil }
+func (m *mutableObservatory) Close() error { return nil }
 func (m *mutableObservatory) GetObservation(context.Context) (proto.Message, error) {
 	return &observatory.ObservationResult{Status: m.status}, nil
 }

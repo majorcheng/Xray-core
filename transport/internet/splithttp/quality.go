@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/apernet/quic-go"
-	"github.com/xtls/xray-core/features/extension"
+	"github.com/xtls/xray-core/app/observatory/extension"
 )
 
 var qualityConnectionSequence atomic.Uint64

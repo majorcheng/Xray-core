@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtls/xray-core/features/extension"
+	"github.com/xtls/xray-core/app/observatory/extension"
 )
 
 // qualityTestProbeTTL 对应 29s 探测间隔的有效期 2×(29s+5s)。

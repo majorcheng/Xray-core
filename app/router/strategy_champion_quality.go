@@ -4,7 +4,7 @@ import (
 	"math"
 	"time"
 
-	"github.com/xtls/xray-core/features/extension"
+	"github.com/xtls/xray-core/app/observatory/extension"
 )
 
 const championQualityCooldown = 30 * time.Second

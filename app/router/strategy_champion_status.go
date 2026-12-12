@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/observatory"
-	"github.com/xtls/xray-core/features/extension"
+	"github.com/xtls/xray-core/app/observatory/extension"
 )
 
 // ChampionStatus 是 metrics/debug vars 使用的只读快照，不参与选路。

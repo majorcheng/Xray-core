@@ -5,10 +5,9 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/xtls/xray-core/app/observatory/extension"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/extension"
-	"github.com/xtls/xray-core/transport"
 )
 
 type relayTracker struct {
@@ -59,7 +58,7 @@ func TestNewRelayAwareLinkDoesNotMarkRelayOnRead(t *testing.T) {
 	tracker := newRelayTracker()
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Tag: "proxy-a"}})
 	ctx = session.TrackedOutboundSignal(ctx, tracker)
-	link := newRelayAwareLink(ctx, &transport.Link{
+	link := newRelayAwareLink(ctx, &buf.Link{
 		Reader: &staticReader{mb: buf.MultiBuffer{buf.FromBytes([]byte("hello"))}},
 		Writer: &discardWriter{},
 	})

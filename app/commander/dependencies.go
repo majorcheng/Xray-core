@@ -1,0 +1,26 @@
+package commander
+
+import (
+	"github.com/xtls/xray-core/app/log"
+	"github.com/xtls/xray-core/app/observatory"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/proxyman/inbound"
+	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/app/stats"
+	"github.com/xtls/xray-core/core/configpb"
+)
+
+// Dependencies supplies the built-in service factories with their instance's components.
+type Dependencies struct {
+	Logger      *log.Instance
+	Observatory observatory.Observatory
+	Router      *router.Router
+	Stats       *stats.Instance
+	Inbound     *inbound.Manager
+	Outbound    outbound.Manager
+	AddInbound  func(*configpb.InboundHandlerConfig) error
+	AddOutbound func(*configpb.OutboundHandlerConfig) error
+	// LoadRoutingConfig resolves a full config file into its router section so
+	// the routing service can reload rules without linking against core.
+	LoadRoutingConfig func(format string, files []string) (*router.Config, error)
+}

@@ -282,7 +282,7 @@ unavailable 后首次对应阶段成功只进入 recovering，3 个不同有效�
 | 实际触及位置 | 变化 |
 | --- | --- |
 | `transport/internet/splithttp/dialer.go`、现有客户端/连接生命周期 | 登记实际 QUIC 连接，采样并在关闭时释放，区分新握手与复用 |
-| `features/extension/outbound_quality.go` | 可选质量接口、来源、物理连接身份、阶段与只读快照 |
+| `app/observatory/extension/quality.go` | 可选质量接口、来源、物理连接身份、阶段与只读快照 |
 | `app/proxyman/outbound/handler.go`、`outbound.go`、传输内存配置 | handler 启动时注册，删除时注销质量归属；恢复探测绕过复用；旧通用业务事件保持独立 |
 | `app/observatory`、`app/observatory/burst` | 复用主动结果，独立聚合运行时数据与时间有效性 |
 | `app/router/strategy_champion*.go` | 综合评分、全候选挑战、快照计票和原子切换 |

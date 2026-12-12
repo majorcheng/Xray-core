@@ -8,10 +8,8 @@ import (
 	"unicode"
 
 	"github.com/xtls/xray-core/app/observatory"
-	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/app/observatory/extension"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/extension"
 )
 
 const (
@@ -42,7 +40,7 @@ type ChampionStrategy struct {
 	Settings    ChampionSettings
 
 	ctx          context.Context
-	observatory  extension.Observatory
+	observatory  observatory.Observatory
 	quality      extension.OutboundQualityObservatory
 	qualityState championQualityState
 
@@ -63,23 +61,18 @@ type championSwitchEvent struct {
 	oldScore, newScore string
 }
 
-func (s *ChampionStrategy) InjectContext(ctx context.Context) {
-	s.ctx = ctx
+// attachObservatory 绑定 observatory；champion 允许没有 observatory，此时退化为普通轮询。
+// quality 模式缺少质量能力时退化为 off 并告警。
+func (s *ChampionStrategy) attachObservatory(obs observatory.Observatory) {
 	s.Settings = s.Settings.normalized()
-	// champion 可以在无 observatory 时退化为普通轮询，因此使用 OptionalFeatures。
-	common.Must(core.OptionalFeatures(s.ctx, func(observatory extension.Observatory) error {
-		s.attachObservatory(observatory)
-		return nil
-	}))
-}
-
-// attachObservatory 绑定 observatory；quality 模式缺少质量能力时退化为 off 并告警。
-func (s *ChampionStrategy) attachObservatory(observatory extension.Observatory) {
-	s.observatory = observatory
+	s.observatory = obs
+	if obs == nil {
+		return
+	}
 	if s.Settings.QualityMode == ChampionQualityOff {
 		return
 	}
-	quality, ok := observatory.(extension.OutboundQualityObservatory)
+	quality, ok := obs.(extension.OutboundQualityObservatory)
 	if !ok {
 		errors.LogWarning(s.ctx, "champion quality mode unavailable",
 			" balancer=", championTagForLog(s.BalancerTag),

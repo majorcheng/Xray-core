@@ -11,17 +11,15 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/app/observatory/extension"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/errors"
 	v2net "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/common/utils"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/extension"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet/tagged"
 	"google.golang.org/protobuf/proto"
 )
@@ -58,10 +56,6 @@ func (o *Observer) ReportOutboundSignal(signal *extension.OutboundSignal) {
 		return
 	}
 	o.overlay.applyWithStatus(signal, o.statusForTagLocked(signal.OutboundTag), 0)
-}
-
-func (o *Observer) Type() interface{} {
-	return extension.ObservatoryType()
 }
 
 func (o *Observer) EnableOutboundQuality() {
@@ -107,13 +101,7 @@ func (o *Observer) Close() error {
 
 func (o *Observer) background() {
 	for !o.finished.Done() {
-		hs, ok := o.ohm.(outbound.HandlerSelector)
-		if !ok {
-			errors.LogInfo(o.ctx, "outbound.Manager is not a HandlerSelector")
-			return
-		}
-
-		outbounds := hs.Select(o.config.SubjectSelector)
+		outbounds := o.ohm.Select(o.config.SubjectSelector)
 
 		o.clearRemovedOutbounds(outbounds)
 
@@ -198,11 +186,7 @@ func (o *Observer) currentObservedOutbounds() ([]string, bool) {
 	if o.config == nil || len(o.config.SubjectSelector) == 0 {
 		return nil, false
 	}
-	hs, ok := o.ohm.(outbound.HandlerSelector)
-	if !ok {
-		return nil, false
-	}
-	return hs.Select(o.config.SubjectSelector), true
+	return o.ohm.Select(o.config.SubjectSelector), true
 }
 
 func (o *Observer) setMonitoredTagsLocked(outbounds []string) {
@@ -377,16 +361,7 @@ func (o *Observer) statusForTagLocked(outbound string) *OutboundStatus {
 	return o.status[location]
 }
 
-func New(ctx context.Context, config *Config) (*Observer, error) {
-	var outboundManager outbound.Manager
-	var dispatcher routing.Dispatcher
-	err := core.RequireFeatures(ctx, func(om outbound.Manager, rd routing.Dispatcher) {
-		outboundManager = om
-		dispatcher = rd
-	})
-	if err != nil {
-		return nil, errors.New("Cannot get depended features").Base(err)
-	}
+func New(ctx context.Context, config *Config, outboundManager outbound.Manager, dispatcher routing.Dispatcher) *Observer {
 	return &Observer{
 		config:     config,
 		ctx:        ctx,
@@ -394,11 +369,5 @@ func New(ctx context.Context, config *Config) (*Observer, error) {
 		dispatcher: dispatcher,
 		overlay:    newRuntimeFeedbackOverlay(),
 		quality:    NewQualityStore(config.SubjectSelector),
-	}, nil
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return New(ctx, config.(*Config))
-	}))
+	}
 }

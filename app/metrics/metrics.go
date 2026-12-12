@@ -11,21 +11,19 @@ import (
 	"strings"
 
 	"github.com/xtls/xray-core/app/observatory"
-	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/router"
+	feature_stats "github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/errors"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/signal/done"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/extension"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	feature_stats "github.com/xtls/xray-core/features/stats"
 )
 
 type MetricsHandler struct {
 	ohm          outbound.Manager
-	statsManager feature_stats.Manager
-	ctx          context.Context
+	router       *router.Router
+	statsManager *feature_stats.Instance
+	observer     observatory.Observatory
 	tag          string
 	listen       string
 	tcpListener  xnet.Listener
@@ -34,21 +32,15 @@ type MetricsHandler struct {
 }
 
 // NewMetricsHandler creates a new MetricsHandler based on the given config.
-func NewMetricsHandler(ctx context.Context, config *Config) (*MetricsHandler, error) {
-	c := &MetricsHandler{
-		ctx:    ctx,
-		tag:    config.Tag,
-		listen: config.Listen,
+func NewMetricsHandler(config *Config, manager outbound.Manager, stats *feature_stats.Instance, observer observatory.Observatory, router *router.Router) *MetricsHandler {
+	return &MetricsHandler{
+		ohm:          manager,
+		router:       router,
+		statsManager: stats,
+		observer:     observer,
+		tag:          config.Tag,
+		listen:       config.Listen,
 	}
-	common.Must(core.RequireFeatures(ctx, func(om outbound.Manager, sm feature_stats.Manager) {
-		c.statsManager = sm
-		c.ohm = om
-	}))
-	return c, nil
-}
-
-func (p *MetricsHandler) Type() interface{} {
-	return (*MetricsHandler)(nil)
 }
 
 func (p *MetricsHandler) Start() error {
@@ -175,11 +167,10 @@ func (p *MetricsHandler) handleDebugVars(w http.ResponseWriter, r *http.Request)
 }
 
 func (p *MetricsHandler) championStatus() interface{} {
-	feature := core.MustFromContext(p.ctx).GetFeature(routing.RouterType())
-	if provider, ok := feature.(interface{ GetChampionStatus() any }); ok {
-		return provider.GetChampionStatus()
+	if p.router == nil {
+		return map[string]interface{}{}
 	}
-	return map[string]interface{}{}
+	return p.router.GetChampionStatus()
 }
 
 func marshalJSON(value interface{}) json.RawMessage {
@@ -220,13 +211,11 @@ func (p *MetricsHandler) stats() map[string]map[string]map[string]int64 {
 }
 
 func (p *MetricsHandler) observatoryStatus() interface{} {
-	feature := core.MustFromContext(p.ctx).GetFeature(extension.ObservatoryType())
-	if feature == nil {
+	if p.observer == nil {
 		return nil
 	}
-	observatoryFeature := feature.(extension.Observatory)
 	resp := map[string]*observatory.OutboundStatus{}
-	if o, err := observatoryFeature.GetObservation(context.Background()); err != nil {
+	if o, err := p.observer.GetObservation(context.Background()); err != nil {
 		return err
 	} else {
 		for _, x := range o.(*observatory.ObservationResult).GetStatus() {
@@ -234,10 +223,4 @@ func (p *MetricsHandler) observatoryStatus() interface{} {
 		}
 	}
 	return resp
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, cfg interface{}) (interface{}, error) {
-		return NewMetricsHandler(ctx, cfg.(*Config))
-	}))
 }

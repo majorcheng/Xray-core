@@ -10,11 +10,11 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/xtls/xray-core/app/router"
 	. "github.com/xtls/xray-core/app/router/command"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/testing/mocks"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -50,7 +50,7 @@ func TestServiceSubscribeRoutingStats(t *testing.T) {
 	// Server goroutine
 	go func() {
 		server := grpc.NewServer()
-		RegisterRoutingServiceServer(server, NewRoutingServer(nil, c))
+		RegisterRoutingServiceServer(server, NewRoutingServer(nil, c, nil))
 		errCh <- server.Serve(lis)
 	}()
 
@@ -184,7 +184,7 @@ func TestServiceSubscribeSubsetOfFields(t *testing.T) {
 	// Server goroutine
 	go func() {
 		server := grpc.NewServer()
-		RegisterRoutingServiceServer(server, NewRoutingServer(nil, c))
+		RegisterRoutingServiceServer(server, NewRoutingServer(nil, c, nil))
 		errCh <- server.Serve(lis)
 	}()
 
@@ -332,7 +332,7 @@ func TestServiceTestRoute(t *testing.T) {
 	// Server goroutine
 	go func() {
 		server := grpc.NewServer()
-		RegisterRoutingServiceServer(server, NewRoutingServer(r, c))
+		RegisterRoutingServiceServer(server, NewRoutingServer(r, c, nil))
 		errCh <- server.Serve(lis)
 	}()
 

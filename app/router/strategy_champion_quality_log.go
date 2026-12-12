@@ -5,8 +5,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/xtls/xray-core/app/observatory/extension"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/features/extension"
 )
 
 func qualityScoreText(c championQualityCandidate) string {

@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/observatory"
+	"github.com/xtls/xray-core/app/observatory/extension"
+	"github.com/xtls/xray-core/app/routing"
 	v2net "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/extension"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet/tagged"
 )
 

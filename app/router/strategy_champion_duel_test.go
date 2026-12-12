@@ -385,7 +385,7 @@ func TestChampionStrategyWarnsWhenQualityUnavailable(t *testing.T) {
 }
 
 func TestBalancingRuleBuildChampionKeepsBalancerTag(t *testing.T) {
-	balancer, err := (&BalancingRule{Tag: "auto", Strategy: "champion", OutboundSelector: []string{"a"}}).Build(nil, nil)
+	balancer, err := (&BalancingRule{Tag: "auto", Strategy: "champion", OutboundSelector: []string{"a"}}).Build(context.Background(), nil, nil)
 	if err != nil {
 		t.Fatalf("unexpected build error: %v", err)
 	}
