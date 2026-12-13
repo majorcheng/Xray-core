@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	gotls "crypto/tls"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
+	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/testing/servers/tcp"
 	"github.com/xtls/xray-core/testing/servers/udp"
 	"github.com/xtls/xray-core/transport/internet"
@@ -23,6 +25,15 @@ import (
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
+
+func init() {
+	// The transport registry is normally filled by the core package, which the
+	// tests do not import. Register the transport under test so that the
+	// downloadSettings conversion works as in production.
+	internet.Transports["splithttp"] = internet.Transport{
+		NewConfig: func() interface{} { return new(Config) },
+	}
+}
 
 func Test_ListenXHAndDial(t *testing.T) {
 	listenPort := tcp.PickPort()
@@ -305,6 +316,124 @@ func Test_ListenXHAndDial_QUIC(t *testing.T) {
 	end := time.Now()
 	if !end.Before(start.Add(time.Second * 5)) {
 		t.Error("end: ", end, " start: ", start)
+	}
+}
+
+// Test_ListenXHAndDial_H2UpH3Down checks that one inbound serves h2 upstream
+// and h3 downstream when the h3 ALPN is configured next to h2.
+func Test_ListenXHAndDial_H2UpH3Down(t *testing.T) {
+	if runtime.GOARCH == "arm64" {
+		return
+	}
+
+	ct, ctHash := cert.MustGenerate(nil, cert.CommonName("localhost"))
+	pinned := [][]byte{ctHash[:]}
+
+	downloadTLS := &tls.Config{
+		PinnedPeerCertSha256: pinned,
+		NextProtocol:         []string{"h3"},
+	}
+	downloadSecurity := serial.ToTypedMessage(downloadTLS)
+	serverTLS := &tls.Config{
+		Certificate:          []*tls.Certificate{tls.ParseCertificate(ct)},
+		PinnedPeerCertSha256: pinned,
+		NextProtocol:         []string{"h2", "http/1.1", "h3"},
+	}
+
+	echo := func(conn stat.Connection) {
+		go func() {
+			defer conn.Close()
+			var b [1024]byte
+			conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			n, err := conn.Read(b[:])
+			if err != nil {
+				return
+			}
+			common.Must2(conn.Write(b[:n]))
+		}()
+	}
+
+	// The TCP and the UDP listener must share the port number.
+	var listen internet.Listener
+	var listenPort net.Port
+	var streamSettings *internet.MemoryStreamConfig
+	for attempt := 0; attempt < 5 && listen == nil; attempt++ {
+		listenPort = tcp.PickPort()
+		streamSettings = &internet.MemoryStreamConfig{
+			ProtocolName: "splithttp",
+			ProtocolSettings: &Config{
+				Path: "/shs",
+				DownloadSettings: &internet.StreamConfig{
+					Address:      net.NewIPOrDomain(net.DomainAddress("localhost")),
+					Port:         uint32(listenPort),
+					ProtocolName: "splithttp",
+					TransportSettings: []*internet.TransportConfig{{
+						ProtocolName: "splithttp",
+						Settings:     serial.ToTypedMessage(&Config{Path: "shs"}),
+					}},
+					SecurityType:     downloadSecurity.Type,
+					SecuritySettings: []*serial.TypedMessage{downloadSecurity},
+				},
+			},
+			SecurityType:     "tls",
+			SecuritySettings: serverTLS,
+		}
+		ln, err := ListenXH(context.Background(), net.LocalHostIP, listenPort, streamSettings, echo)
+		if err != nil {
+			t.Log("attempt ", attempt, " failed: ", err)
+			continue
+		}
+		listen = ln
+	}
+	if listen == nil {
+		t.Fatal("failed to listen on the same TCP and UDP port")
+	}
+	defer listen.Close()
+
+	if got := listen.Addr().Network(); got != "tcp" {
+		t.Error("Addr() should report the TCP listener, got: ", got)
+	}
+
+	// h3 must not be negotiated on the TCP listener.
+	tcpConn, err := internet.DialSystem(context.Background(), net.TCPDestination(net.DomainAddress("localhost"), listenPort), nil)
+	common.Must(err)
+	tlsConn := gotls.Client(tcpConn, &gotls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{"h3"},
+	})
+	if err := tlsConn.Handshake(); err == nil {
+		t.Error("expected the TCP listener to reject the h3 ALPN")
+	}
+	_ = tcpConn.Close()
+
+	conn, err := Dial(context.Background(), net.TCPDestination(net.DomainAddress("localhost"), listenPort), streamSettings)
+	common.Must(err)
+	defer conn.Close()
+
+	payload := []byte("h2 upstream h3 downstream")
+	common.Must2(conn.Write(payload))
+
+	var b [128]byte
+	n, err := io.ReadFull(conn, b[:len(payload)])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b[:n]) != string(payload) {
+		t.Error("response: ", string(b[:n]))
+	}
+}
+
+func Test_Dial_DownloadSettingsWithoutAddress(t *testing.T) {
+	streamSettings := &internet.MemoryStreamConfig{
+		ProtocolName: "splithttp",
+		ProtocolSettings: &Config{
+			Path:             "/sh",
+			DownloadSettings: &internet.StreamConfig{ProtocolName: "splithttp"},
+		},
+	}
+	_, err := Dial(context.Background(), net.TCPDestination(net.DomainAddress("localhost"), net.Port(1)), streamSettings)
+	if err == nil {
+		t.Fatal("expected an error for downloadSettings without address and port")
 	}
 }
 

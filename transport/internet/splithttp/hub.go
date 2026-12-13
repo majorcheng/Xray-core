@@ -3,14 +3,12 @@ package splithttp
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	gotls "crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,8 +18,6 @@ import (
 
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
-	goreality "github.com/xtls/reality"
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -31,7 +27,6 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion"
 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion/bbr"
-	"github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
@@ -43,7 +38,8 @@ type requestHandler struct {
 	ln             *Listener
 	sessionMu      *sync.Mutex
 	sessions       sync.Map
-	localAddr      net.Addr
+	tcpLocalAddr   net.Addr
+	h3LocalAddr    net.Addr
 	socketSettings *internet.SocketConfig
 }
 
@@ -385,7 +381,10 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 			Reader:         request.Body,
 			ResponseWriter: writer,
 		}
-		localAddr := h.localAddr
+		localAddr := h.tcpLocalAddr
+		if request.ProtoMajor == 3 {
+			localAddr = h.h3LocalAddr
+		}
 		if la, ok := request.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
 			localAddr = la
 		}
@@ -448,7 +447,6 @@ type Listener struct {
 	h3listener http3.QUICListener
 	config     *Config
 	addConn    internet.ConnHandler
-	isH3       bool
 }
 
 func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSettings *internet.MemoryStreamConfig, addConn internet.ConnHandler) (internet.Listener, error) {
@@ -470,148 +468,76 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
 		sessions:       sync.Map{},
 		socketSettings: streamSettings.SocketSettings,
 	}
+
+	// The h3 ALPN enables a QUIC listener next to the TCP listener, unless the
+	// address is a Unix socket. A TCP listener is kept whenever the remaining
+	// ALPN list is not empty, so that a single inbound serves h2 upstream and
+	// h3 downstream at the same port.
 	tlsConfig := getTLSConfig(streamSettings)
-	l.isH3 = len(tlsConfig.NextProtos) == 1 && tlsConfig.NextProtos[0] == "h3"
+	h3ALPN := slices.Contains(tlsConfig.NextProtos, "h3")
+	isUnix := port == net.Port(0)
+	hasH3 := !isUnix && h3ALPN
+	tcpALPN := slices.DeleteFunc(slices.Clone(tlsConfig.NextProtos), func(proto string) bool {
+		return proto == "h3"
+	})
+	hasTCP := isUnix || !h3ALPN || len(tcpALPN) > 0
 
-	var err error
-	if l.isH3 {
-		var pktConn net.PacketConn
-		var err error
-		if streamSettings.FinalMask != nil {
-			pktConn, err = streamSettings.FinalMask.ListenPacket(context.Background(), &net.UDPAddr{IP: address.IP(), Port: int(port)})
-		} else {
-			pktConn, err = internet.ListenSystemPacket(context.Background(), &net.UDPAddr{IP: address.IP(), Port: int(port)}, streamSettings.SocketSettings)
+	var http2Config *http.HTTP2Config
+	if len(l.config.H2Params) > 0 {
+		http2Config = new(http.HTTP2Config)
+		if err := json.Unmarshal(l.config.H2Params, http2Config); err != nil {
+			return nil, errors.New("failed to parse HTTP2Config").Base(err)
 		}
-		if err != nil {
-			return nil, errors.New("failed to listen UDP for XHTTP/3 on ", address, ":", port).Base(err)
-		}
-
-		quicParams := streamSettings.QuicParams
-		if quicParams == nil {
-			quicParams = &internet.QuicParams{
-				BbrProfile: string(bbr.ProfileStandard),
-			}
-		}
-
-		quicConfig := &quic.Config{
-			InitialStreamReceiveWindow:     quicParams.InitStreamReceiveWindow,
-			MaxStreamReceiveWindow:         quicParams.MaxStreamReceiveWindow,
-			InitialConnectionReceiveWindow: quicParams.InitConnReceiveWindow,
-			MaxConnectionReceiveWindow:     quicParams.MaxConnReceiveWindow,
-			MaxIdleTimeout:                 time.Duration(quicParams.MaxIdleTimeout) * time.Second,
-			MaxIncomingStreams:             quicParams.MaxIncomingStreams,
-			DisablePathMTUDiscovery:        quicParams.DisablePathMtuDiscovery || (runtime.GOOS != "linux" && runtime.GOOS != "windows" && runtime.GOOS != "darwin"),
-		}
-
-		var k *quic.StatelessResetKey
-		if !quicParams.DisableStatelessReset {
-			k = &quic.StatelessResetKey{}
-			common.Must2(rand.Read((*k)[:]))
-		}
-
-		tr := &quic.Transport{Conn: pktConn, DisableGSO: quicParams.DisableGSO, StatelessResetKey: k}
-
-		l.h3listener, err = tr.ListenEarly(tlsConfig, quicConfig)
-		if err != nil {
-			return nil, errors.New("failed to listen QUIC for XHTTP/3 on ", address, ":", port).Base(err)
-		}
-		l.h3listener = &QListener{
-			QUICListener: l.h3listener,
-			quicParams:   quicParams,
-		}
-		errors.LogInfo(ctx, "listening QUIC for XHTTP/3 on ", address, ":", port)
-
-		handler.localAddr = l.h3listener.Addr()
-
-		l.h3server = &http3.Server{
-			Handler: handler,
-		}
-		go func() {
-			if err := l.h3server.ServeListener(l.h3listener); err != nil {
-				errors.LogErrorInner(ctx, err, "failed to serve HTTP/3 for XHTTP/3")
-			}
-			_ = tr.Close()
-			_ = pktConn.Close()
-		}()
-	} else {
-		var addr net.Addr
-		if port == net.Port(0) { // unix
-			addr = &net.UnixAddr{Name: address.Domain(), Net: "unix"}
-		} else { // tcp
-			addr = &net.TCPAddr{IP: address.IP(), Port: int(port)}
-		}
-		if streamSettings.FinalMask != nil {
-			l.listener, err = streamSettings.FinalMask.Listen(ctx, addr)
-		} else {
-			l.listener, err = internet.ListenSystem(ctx, addr, streamSettings.SocketSettings)
-		}
-		if err != nil {
-			return nil, errors.New("failed to listen ", addr.Network(), " for XHTTP on ", address, ":", port).Base(err)
-		}
-		errors.LogInfo(ctx, "listening ", addr.Network(), " for XHTTP on ", address, ":", port)
 	}
 
-	// tcp/unix (h1/h2)
+	if hasTCP {
+		if err := l.listenTCP(ctx, address, port, streamSettings, tlsConfig, tcpALPN); err != nil {
+			return nil, err
+		}
+		handler.tcpLocalAddr = l.listener.Addr()
+	}
+	if hasH3 {
+		tr, pktConn, err := l.listenQUIC(ctx, address, port, streamSettings, tlsConfig, handler)
+		if err != nil {
+			if l.listener != nil {
+				_ = l.listener.Close()
+			}
+			return nil, err
+		}
+		handler.h3LocalAddr = l.h3listener.Addr()
+		l.serveQUIC(ctx, tr, pktConn)
+	}
+
 	if l.listener != nil {
-		if config := tls.ConfigFromStreamSettings(streamSettings); config != nil {
-			if tlsConfig := config.GetTLSConfig(); tlsConfig != nil {
-				l.listener = gotls.NewListener(l.listener, tlsConfig)
-			}
-		}
-		if config := reality.ConfigFromStreamSettings(streamSettings); config != nil {
-			l.listener = goreality.NewListener(l.listener, config.GetREALITYConfig())
-		}
-
-		handler.localAddr = l.listener.Addr()
-
-		var http2Config *http.HTTP2Config
-		if len(l.config.H2Params) > 0 {
-			http2Config = new(http.HTTP2Config)
-			if err := json.Unmarshal(l.config.H2Params, http2Config); err != nil {
-				return nil, errors.New("failed to parse HTTP2Config").Base(err)
-			}
-		}
-
-		// server can handle both plaintext HTTP/1.1 and h2c
-		protocols := new(http.Protocols)
-		protocols.SetHTTP1(true)
-		protocols.SetUnencryptedHTTP2(true)
-		l.server = http.Server{
-			Handler:           handler,
-			ReadHeaderTimeout: time.Second * 4,
-			MaxHeaderBytes:    l.config.GetNormalizedServerMaxHeaderBytes(),
-			Protocols:         protocols,
-			HTTP2:             http2Config,
-		}
-		go func() {
-			if err := l.server.Serve(l.listener); err != nil {
-				errors.LogErrorInner(ctx, err, "failed to serve HTTP for XHTTP")
-			}
-		}()
+		l.serveHTTP(ctx, handler, http2Config)
 	}
-
-	return l, err
+	return l, nil
 }
 
 // Addr implements net.Listener.Addr().
 func (ln *Listener) Addr() net.Addr {
-	if ln.h3listener != nil {
-		return ln.h3listener.Addr()
-	}
 	if ln.listener != nil {
 		return ln.listener.Addr()
+	}
+	if ln.h3listener != nil {
+		return ln.h3listener.Addr()
 	}
 	return nil
 }
 
 // Close implements net.Listener.Close().
 func (ln *Listener) Close() error {
-	if ln.h3server != nil {
-		return ln.h3server.Close()
-	} else if ln.listener != nil {
-		return ln.listener.Close()
+	var errs []error
+	if ln.listener != nil {
+		errs = append(errs, ln.listener.Close())
 	}
-	return errors.New("listener does not have an HTTP/3 server or a net.listener")
+	if ln.h3server != nil {
+		errs = append(errs, ln.h3server.Close())
+	}
+	if len(errs) == 0 {
+		return errors.New("listener does not have an HTTP/3 server or a net.listener")
+	}
+	return errors.Combine(errs...)
 }
 
 func getTLSConfig(streamSettings *internet.MemoryStreamConfig) *gotls.Config {
