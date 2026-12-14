@@ -453,7 +453,8 @@ func (b *bbrSender) OnPacketSent(
 	b.lastSentPacket = packetNumber
 	b.bytesInFlight = bytesInFlight
 
-	if bytesInFlight == 0 {
+	// quic-go reports bytesInFlight after adding the current ack-eliciting packet.
+	if bytesInFlight == 0 || (isRetransmittable && bytesInFlight == bytes) {
 		b.exitingQuiescence = true
 	}
 

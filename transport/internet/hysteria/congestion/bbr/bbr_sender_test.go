@@ -2,10 +2,24 @@ package bbr
 
 import (
 	"testing"
+	"time"
 
 	"github.com/apernet/quic-go/congestion"
+	"github.com/apernet/quic-go/monotime"
 	"github.com/stretchr/testify/require"
 )
+
+type testRTTStatsProvider struct{}
+
+func (testRTTStatsProvider) MinRTT() time.Duration                  { return 0 }
+func (testRTTStatsProvider) LatestRTT() time.Duration               { return 0 }
+func (testRTTStatsProvider) SmoothedRTT() time.Duration             { return 0 }
+func (testRTTStatsProvider) MeanDeviation() time.Duration           { return 0 }
+func (testRTTStatsProvider) MaxAckDelay() time.Duration             { return 0 }
+func (testRTTStatsProvider) PTO(bool) time.Duration                 { return 0 }
+func (testRTTStatsProvider) UpdateRTT(time.Duration, time.Duration) {}
+func (testRTTStatsProvider) SetMaxAckDelay(time.Duration)           {}
+func (testRTTStatsProvider) SetInitialRTT(time.Duration)            {}
 
 func TestSetMaxDatagramSizeRescalesPacketSizedWindows(t *testing.T) {
 	const oldMaxDatagramSize = congestion.ByteCount(1000)
@@ -127,4 +141,27 @@ func TestParseProfile(t *testing.T) {
 
 	_, err = ParseProfile("turbo")
 	require.EqualError(t, err, `unsupported BBR profile "turbo"`)
+}
+
+func TestOnPacketSentUsesPostIncrementBytesInFlight(t *testing.T) {
+	const packetSize = congestion.ByteCount(congestion.InitialPacketSize)
+	b := NewBbrSender(DefaultClock{}, packetSize, ProfileStandard)
+	b.SetRTTStatsProvider(testRTTStatsProvider{})
+	sentTime := monotime.Now()
+
+	b.OnPacketSent(sentTime, packetSize, 1, packetSize, true)
+
+	require.True(t, b.exitingQuiescence)
+	entry := b.sampler.connectionStateMap.GetEntry(1)
+	require.NotNil(t, entry)
+	require.Equal(t, packetSize, entry.sendTimeState.bytesInFlight)
+	require.Equal(t, sentTime, b.sampler.lastAckedPacketSentTime)
+
+	b.exitingQuiescence = false
+	b.OnPacketSent(sentTime, 2*packetSize, 2, packetSize, true)
+
+	require.False(t, b.exitingQuiescence)
+	entry = b.sampler.connectionStateMap.GetEntry(2)
+	require.NotNil(t, entry)
+	require.Equal(t, 2*packetSize, entry.sendTimeState.bytesInFlight)
 }

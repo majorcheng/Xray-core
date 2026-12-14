@@ -572,7 +572,9 @@ func (b *bandwidthSampler) OnPacketSent(
 	// artificially low samples for most packets in flight, but it provides with
 	// samples at important points where we would not have them otherwise, most
 	// importantly at the beginning of the connection.
-	if bytesInFlight == 0 {
+	// quic-go reports bytesInFlight after adding the current packet, so
+	// bytesInFlight == bytes means no packets were in flight before this one.
+	if bytesInFlight == bytes {
 		b.lastAckedPacketAckTime = sentTime
 		if b.overestimateAvoidance {
 			b.recentAckPoints.Clear()
@@ -590,7 +592,7 @@ func (b *bandwidthSampler) OnPacketSent(
 	b.connectionStateMap.Emplace(packetNumber, newConnectionStateOnSentPacket(
 		sentTime,
 		bytes,
-		bytesInFlight+bytes,
+		bytesInFlight,
 		b,
 	))
 }
