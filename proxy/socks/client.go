@@ -5,79 +5,29 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/retry"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/task"
-	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
 // Client is a Socks5 client.
 type Client struct {
+	parent        *proxyman.Handler
 	server        *protocol.ServerSpec
 	policyManager *policy.Instance
 }
 
-const (
-	dialRetryAttempts = 5
-	dialRetryStep     = 100 * time.Millisecond
-)
-
-func (c *Client) dialWithOptionalTimeout(ctx context.Context, dialer internet.Dialer, dest net.Destination, timeout time.Duration) (stat.Connection, error) {
-	dialCtx := ctx
-	cancel := func() {}
-	if timeout > 0 {
-		dialCtx, cancel = context.WithTimeout(ctx, timeout)
-	}
-	defer cancel()
-	return dialer.Dial(dialCtx, dest)
-}
-
-func (c *Client) dialWithRetry(ctx context.Context, dialer internet.Dialer, dest net.Destination, timeout time.Duration) (stat.Connection, error) {
-	var lastErr error
-	for attempt := 0; attempt < dialRetryAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-
-		conn, err := c.dialWithOptionalTimeout(ctx, dialer, dest, timeout)
-		if err == nil {
-			return conn, nil
-		}
-		lastErr = err
-
-		if attempt == dialRetryAttempts-1 {
-			break
-		}
-
-		sleepFor := time.Duration(attempt) * dialRetryStep
-		if sleepFor <= 0 {
-			continue
-		}
-
-		timer := time.NewTimer(sleepFor)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			return nil, ctx.Err()
-		}
-	}
-	return nil, errors.New("all retry attempts failed").Base(lastErr)
-}
-
 // NewClient create a new Socks5 client based on the given config.
 func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
+	instance := runtime.MustFromContext(ctx)
 	if config.Server == nil {
 		return nil, errors.New(`no target server found`)
 	}
@@ -86,17 +36,17 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 		return nil, errors.New("failed to get server spec").Base(err)
 	}
 
-	deps := proxy.DependenciesFromContext(ctx)
 	c := &Client{
+		parent:        proxyman.FromContext(ctx),
 		server:        server,
-		policyManager: deps.Policy,
+		policyManager: instance.Policy,
 	}
 
 	return c, nil
 }
 
 // Process implements proxy.Outbound.Process.
-func (c *Client) Process(ctx context.Context, link *buf.Link, dialer internet.Dialer) error {
+func (c *Client) Process(ctx context.Context, link *buf.Link) error {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {
@@ -110,16 +60,18 @@ func (c *Client) Process(ctx context.Context, link *buf.Link, dialer internet.Di
 	// Outbound server.
 	server := c.server
 	dest := server.Destination
-	user := server.User
-
-	p := c.policyManager.ForLevel(0)
-	if user != nil {
-		p = c.policyManager.ForLevel(user.Level)
-	}
-
 	// Connection to the outbound server.
-	conn, err := c.dialWithRetry(ctx, dialer, dest, p.Timeouts.Handshake)
-	if err != nil {
+	var conn stat.Connection
+
+	if err := retry.ExponentialBackoff(5, 100).On(func() error {
+		rawConn, err := c.parent.Transport.Dial(ctx, dest)
+		if err != nil {
+			return err
+		}
+		conn = c.parent.WrapStatConn(rawConn)
+
+		return nil
+	}); err != nil {
 		return errors.New("failed to find an available destination").Base(err)
 	}
 
@@ -128,6 +80,8 @@ func (c *Client) Process(ctx context.Context, link *buf.Link, dialer internet.Di
 			errors.LogInfoInner(ctx, err, "failed to closed connection")
 		}
 	}()
+
+	p := c.policyManager.ForLevel(0)
 
 	request := &protocol.RequestHeader{
 		Version: socks5Version,
@@ -140,16 +94,18 @@ func (c *Client) Process(ctx context.Context, link *buf.Link, dialer internet.Di
 		request.Command = protocol.RequestCommandUDP
 	}
 
+	user := server.User
 	if user != nil {
 		request.User = user
+		p = c.policyManager.ForLevel(user.Level)
 	}
 
-	if p.Timeouts.Handshake > 0 {
-		if err := conn.SetDeadline(time.Now().Add(p.Timeouts.Handshake)); err != nil {
-			errors.LogInfoInner(ctx, err, "failed to set deadline for handshake")
-		}
+	if err := conn.SetDeadline(time.Now().Add(p.Timeouts.Handshake)); err != nil {
+		errors.LogInfoInner(ctx, err, "failed to set deadline for handshake")
 	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	udpRequest, err := ClientHandshake(request, conn, conn)
+	stop()
 	if err != nil {
 		return errors.New("failed to establish connection to server").Base(err)
 	}
@@ -163,19 +119,8 @@ func (c *Client) Process(ctx context.Context, link *buf.Link, dialer internet.Di
 		errors.LogInfoInner(ctx, err, "failed to clear deadline after handshake")
 	}
 
-	var newCtx context.Context
-	var newCancel context.CancelFunc
-	if session.TimeoutOnlyFromContext(ctx) {
-		newCtx, newCancel = context.WithCancel(context.Background())
-	}
-
 	ctx, cancel := context.WithCancel(ctx)
-	timer := signal.CancelAfterInactivity(ctx, func() {
-		cancel()
-		if newCancel != nil {
-			newCancel()
-		}
-	}, p.Timeouts.ConnectionIdle)
+	timer := signal.CancelAfterInactivity(ctx, cancel, p.Timeouts.ConnectionIdle)
 
 	var requestFunc func() error
 	var responseFunc func() error
@@ -190,13 +135,13 @@ func (c *Client) Process(ctx context.Context, link *buf.Link, dialer internet.Di
 			return buf.Copy(buf.NewReader(conn), link.Writer, buf.UpdateActivity(timer))
 		}
 	} else if request.Command == protocol.RequestCommandUDP {
-		if udpRequest == nil {
-			return errors.New("failed to establish UDP relay endpoint")
-		}
-		udpConn, err := c.dialWithOptionalTimeout(ctx, dialer, udpRequest.Destination(), p.Timeouts.Handshake)
+		udpDest := udpRequest.Destination()
+		udpDest.Network = net.Network_UDP
+		udpConn, err := c.parent.StreamSettings.FinalMask.DialUDP(ctx, udpDest)
 		if err != nil {
 			return errors.New("failed to create UDP connection").Base(err)
 		}
+		udpConn = c.parent.WrapStatConn(udpConn)
 		defer udpConn.Close()
 		requestFunc = func() error {
 			defer timer.SetTimeout(p.Timeouts.DownlinkOnly)
@@ -209,10 +154,6 @@ func (c *Client) Process(ctx context.Context, link *buf.Link, dialer internet.Di
 			reader := &UDPReader{Reader: udpConn}
 			return buf.Copy(reader, link.Writer, buf.UpdateActivity(timer))
 		}
-	}
-
-	if newCtx != nil {
-		ctx = newCtx
 	}
 
 	responseDonePost := task.OnSuccess(responseFunc, task.Close(link.Writer))

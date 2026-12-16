@@ -35,13 +35,13 @@ func TestOutboundQualityManagerLifecycle(t *testing.T) {
 	store.Enable()
 	defer store.Close()
 	newHandler := func() *Handler {
-		return &Handler{tag: "line-a", streamSettings: &internet.MemoryStreamConfig{}, quality: handlerQualityObserver{store}}
+		return &Handler{tag: "line-a", StreamSettings: &internet.MemoryStreamConfig{}, quality: handlerQualityObserver{store}}
 	}
 	first := newHandler()
 	if err = m.AddHandler(ctx, first); err != nil {
 		t.Fatal(err)
 	}
-	reporter := first.streamSettings.OutboundQuality
+	reporter := first.StreamSettings.OutboundQuality
 	store.RecordProbe(store.BeginProbe("line-a", time.Minute), 40*time.Millisecond, false, "")
 	generation := store.Snapshot().Outbounds[0].Generation
 	if err = m.AddHandler(ctx, newHandler()); err == nil {
@@ -62,7 +62,7 @@ func TestOutboundQualityManagerLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	first.closeQuality()
-	if !second.streamSettings.OutboundQuality.Enabled() {
+	if !second.StreamSettings.OutboundQuality.Enabled() {
 		t.Fatal("late old close invalidated replacement")
 	}
 	second.closeQuality()

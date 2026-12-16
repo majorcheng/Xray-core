@@ -98,12 +98,12 @@ func testQUICQualityH3Lifecycle(t *testing.T, masks []*serial.TypedMessage) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if (settings.FinalMask != nil) != (len(masks) != 0) {
+	if (settings.FinalMask.HasMasks()) != (len(masks) != 0) {
 		t.Fatal("FinalMask initialization does not match configured masks")
 	}
 	settings.OutboundQuality = events
 	dest := v2net.UDPDestination(v2net.LocalHostIP, v2net.Port(listener.Addr().(*net.UDPAddr).Port))
-	client := createHTTPClient(dest, settings).(*DefaultDialerClient)
+	client := createHTTPClient(context.Background(), dest, settings).(*DefaultDialerClient)
 	t.Cleanup(func() { client.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -159,13 +159,16 @@ func testQUICQualityH3Lifecycle(t *testing.T, masks []*serial.TypedMessage) {
 func TestQUICQualityFreshProbeBypassesPool(t *testing.T) {
 	settings := &internet.MemoryStreamConfig{ProtocolName: "splithttp", ProtocolSettings: &Config{}}
 	dest := v2net.TCPDestination(v2net.LocalHostIP, 443)
-	regular, pool := getHTTPClient(context.Background(), dest, settings)
-	defer func() {
-		globalDialerAccess.Lock()
-		delete(globalDialerMap, dialerConf{dest, settings})
-		globalDialerAccess.Unlock()
-	}()
-	fresh, privatePool := getHTTPClient(extension.FreshQualityProbe(context.Background()), dest, settings)
+	d := &dialer{ctx: context.Background(), settings: settings, xmux: make(map[dialerConf]*XmuxManager)}
+	defer d.Close()
+	regular, pool, err := d.getHTTPClient(context.Background(), dest, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, privatePool, err := d.getHTTPClient(extension.FreshQualityProbe(context.Background()), dest, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if pool == nil || privatePool != nil || regular == fresh {
 		t.Fatal("recovery probe reused ordinary pool")
 	}

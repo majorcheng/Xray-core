@@ -189,8 +189,8 @@ func (o *Observer) Close() error {
 	if o.quality != nil {
 		o.quality.Close()
 	}
+	o.hp.StopScheduler()
 	if o.finished != nil {
-		o.hp.StopScheduler()
 		return o.finished.Close()
 	}
 	return nil

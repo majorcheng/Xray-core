@@ -30,11 +30,7 @@ func (l *Listener) listenTCP(ctx context.Context, address net.Address, port net.
 		addr = &net.TCPAddr{IP: address.IP(), Port: int(port)}
 	}
 	var err error
-	if streamSettings.FinalMask != nil {
-		l.listener, err = streamSettings.FinalMask.Listen(ctx, addr)
-	} else {
-		l.listener, err = internet.ListenSystem(ctx, addr, streamSettings.SocketSettings)
-	}
+	l.listener, err = streamSettings.FinalMask.ListenTCP(ctx, addr)
 	if err != nil {
 		return errors.New("failed to listen ", addr.Network(), " for XHTTP on ", address, ":", port).Base(err)
 	}
@@ -55,13 +51,7 @@ func (l *Listener) listenTCP(ctx context.Context, address net.Address, port net.
 // listenQUIC creates the UDP listener and the HTTP/3 server. The QUIC TLS
 // config is forced to the h3 ALPN, because QUIC requires it.
 func (l *Listener) listenQUIC(ctx context.Context, address net.Address, port net.Port, streamSettings *internet.MemoryStreamConfig, tlsConfig *gotls.Config, handler http.Handler) (*quic.Transport, net.PacketConn, error) {
-	var pktConn net.PacketConn
-	var err error
-	if streamSettings.FinalMask != nil {
-		pktConn, err = streamSettings.FinalMask.ListenPacket(context.Background(), &net.UDPAddr{IP: address.IP(), Port: int(port)})
-	} else {
-		pktConn, err = internet.ListenSystemPacket(context.Background(), &net.UDPAddr{IP: address.IP(), Port: int(port)}, streamSettings.SocketSettings)
-	}
+	pktConn, err := streamSettings.FinalMask.ListenUDP(ctx, &net.UDPAddr{IP: address.IP(), Port: int(port)})
 	if err != nil {
 		return nil, nil, errors.New("failed to listen UDP for XHTTP/3 on ", address, ":", port).Base(err)
 	}

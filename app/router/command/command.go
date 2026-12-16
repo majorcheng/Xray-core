@@ -12,6 +12,7 @@ import (
 	"github.com/xtls/xray-core/common/cmdarg"
 	"github.com/xtls/xray-core/common/errors"
 	cserial "github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/core/runtime"
 	"google.golang.org/grpc"
 )
 
@@ -125,8 +126,8 @@ func (s *routingServer) TestRoute(ctx context.Context, request *TestRouteRequest
 		return nil, err
 	}
 	if request.PublishResult && s.routingStats != nil {
-		ctx, _ := context.WithTimeout(context.Background(), 4*time.Second)
-		s.routingStats.Publish(ctx, route)
+		publishCtx, _ := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
+		s.routingStats.Publish(publishCtx, route)
 	}
 	return AsProtobufMessage(request.FieldSelectors)(route), nil
 }
@@ -178,6 +179,7 @@ func (s *service) Register(server *grpc.Server) {
 	server.RegisterService(&vCoreDesc, rs)
 }
 
-func NewService(_ context.Context, _ *Config, deps commander.Dependencies) (commander.Service, error) {
-	return &service{router: deps.Router, loadConfig: deps.LoadRoutingConfig}, nil
+func NewService(ctx context.Context, _ *Config) (commander.Service, error) {
+	rt := runtime.MustFromContext(ctx)
+	return &service{router: rt.Router, loadConfig: rt.LoadRoutingConfig}, nil
 }

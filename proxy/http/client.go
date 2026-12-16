@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/policy"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/bytespool"
 	"github.com/xtls/xray-core/common/errors"
@@ -23,17 +24,21 @@ import (
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/common/utils"
-	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
 	"golang.org/x/net/http2"
 )
 
 type Client struct {
+	parent        *proxyman.Handler
 	server        *protocol.ServerSpec
 	policyManager *policy.Instance
 	header        []*Header
+
+	cachedH2Mu sync.Mutex
+	cachedH2   *h2Conn
+	closed     bool
 }
 
 type h2Conn struct {
@@ -41,115 +46,22 @@ type h2Conn struct {
 	h2Conn  *http2.ClientConn
 }
 
-const (
-	connectHandshakeTimeout = 8 * time.Second
-	h2RetireTimeout         = 5 * time.Second
-)
-
-var (
-	cachedH2Mutex   sync.Mutex
-	cachedH2Conns   map[net.Destination]h2Conn
-	bufioReaderPool = sync.Pool{
-		New: func() interface{} {
-			return bufio.NewReaderSize(nil, 4096)
-		},
+// Close implements common.Closable.
+func (c *Client) Close() error {
+	c.cachedH2Mu.Lock()
+	c.closed = true
+	cached := c.cachedH2
+	c.cachedH2 = nil
+	c.cachedH2Mu.Unlock()
+	if cached != nil {
+		return cached.h2Conn.Close()
 	}
-)
-
-func loadCachedH2Conn(dest net.Destination) (h2Conn, bool) {
-	cachedH2Mutex.Lock()
-	conn, found := cachedH2Conns[dest]
-	cachedH2Mutex.Unlock()
-	return conn, found
-}
-
-func sameH2Conn(a, b h2Conn) bool {
-	if a.h2Conn != nil || b.h2Conn != nil {
-		return a.h2Conn == b.h2Conn
-	}
-	return a.rawConn == b.rawConn
-}
-
-func storeCachedH2Conn(dest net.Destination, conn h2Conn) {
-	var oldConn h2Conn
-	var hasOldConn bool
-
-	cachedH2Mutex.Lock()
-	if cachedH2Conns == nil {
-		cachedH2Conns = make(map[net.Destination]h2Conn)
-	}
-	if old, found := cachedH2Conns[dest]; found && !sameH2Conn(old, conn) {
-		oldConn = old
-		hasOldConn = true
-	}
-	cachedH2Conns[dest] = conn
-	cachedH2Mutex.Unlock()
-
-	if hasOldConn {
-		retireH2Conn(oldConn)
-	}
-}
-
-func evictCachedH2Conn(dest net.Destination, expect h2Conn) bool {
-	var staleConn h2Conn
-	evicted := false
-
-	cachedH2Mutex.Lock()
-	if current, found := cachedH2Conns[dest]; found && sameH2Conn(current, expect) {
-		delete(cachedH2Conns, dest)
-		staleConn = current
-		evicted = true
-	}
-	cachedH2Mutex.Unlock()
-
-	if evicted {
-		retireH2Conn(staleConn)
-	}
-	return evicted
-}
-
-func retireH2Conn(conn h2Conn) {
-	if conn.h2Conn == nil {
-		if conn.rawConn != nil {
-			_ = conn.rawConn.Close()
-		}
-		return
-	}
-
-	go func() {
-		conn.h2Conn.SetDoNotReuse()
-
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), h2RetireTimeout)
-		err := conn.h2Conn.Shutdown(shutdownCtx)
-		cancel()
-		if err != nil && conn.rawConn != nil {
-			_ = conn.rawConn.Close()
-		}
-	}()
-}
-
-func withConnectTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
-	if _, found := ctx.Deadline(); found {
-		return context.WithCancel(ctx)
-	}
-	return context.WithTimeout(ctx, connectHandshakeTimeout)
-}
-
-func setConnectDeadline(conn net.Conn, ctx context.Context) func() {
-	deadline := time.Now().Add(connectHandshakeTimeout)
-	if ctxDeadline, found := ctx.Deadline(); found && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
-	if err := conn.SetDeadline(deadline); err != nil {
-		return func() {}
-	}
-	return func() {
-		_ = conn.SetDeadline(time.Time{})
-	}
+	return nil
 }
 
 // NewClient create a new http client based on the given config.
 func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
+	instance := runtime.MustFromContext(ctx)
 	if config.Server == nil {
 		return nil, errors.New(`no target server found`)
 	}
@@ -158,16 +70,16 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 		return nil, errors.New("failed to get server spec").Base(err)
 	}
 
-	deps := proxy.DependenciesFromContext(ctx)
 	return &Client{
+		parent:        proxyman.FromContext(ctx),
 		server:        server,
-		policyManager: deps.Policy,
+		policyManager: instance.Policy,
 		header:        config.Header,
 	}, nil
 }
 
 // Process implements proxy.Outbound.Process. We first create a socket tunnel via HTTP CONNECT method, then redirect all inbound traffic to that tunnel.
-func (c *Client) Process(ctx context.Context, link *buf.Link, dialer internet.Dialer) error {
+func (c *Client) Process(ctx context.Context, link *buf.Link) error {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {
@@ -208,7 +120,7 @@ func (c *Client) Process(ctx context.Context, link *buf.Link, dialer internet.Di
 	}
 
 	if err := retry.ExponentialBackoff(5, 100).On(func() error {
-		netConn, err := setUpHTTPTunnel(ctx, dest, targetAddr, user, dialer, header, firstPayload)
+		netConn, err := c.setUpHTTPTunnel(ctx, dest, targetAddr, user, header, firstPayload)
 		if netConn != nil {
 			if _, ok := netConn.(*http2Conn); !ok {
 				if _, err := netConn.Write(firstPayload); err != nil {
@@ -234,19 +146,8 @@ func (c *Client) Process(ctx context.Context, link *buf.Link, dialer internet.Di
 		p = c.policyManager.ForLevel(user.Level)
 	}
 
-	var newCtx context.Context
-	var newCancel context.CancelFunc
-	if session.TimeoutOnlyFromContext(ctx) {
-		newCtx, newCancel = context.WithCancel(context.Background())
-	}
-
 	ctx, cancel := context.WithCancel(ctx)
-	timer := signal.CancelAfterInactivity(ctx, func() {
-		cancel()
-		if newCancel != nil {
-			newCancel()
-		}
-	}, p.Timeouts.ConnectionIdle)
+	timer := signal.CancelAfterInactivity(ctx, cancel, p.Timeouts.ConnectionIdle)
 
 	requestFunc := func() error {
 		defer timer.SetTimeout(p.Timeouts.DownlinkOnly)
@@ -256,10 +157,6 @@ func (c *Client) Process(ctx context.Context, link *buf.Link, dialer internet.Di
 		ob.CanSpliceCopy = 1
 		defer timer.SetTimeout(p.Timeouts.UplinkOnly)
 		return buf.Copy(buf.NewReader(conn), link.Writer, buf.UpdateActivity(timer))
-	}
-
-	if newCtx != nil {
-		ctx = newCtx
 	}
 
 	responseDonePost := task.OnSuccess(responseFunc, task.Close(link.Writer))
@@ -313,7 +210,7 @@ func fillRequestHeader(ctx context.Context, header []*Header) ([]*Header, error)
 }
 
 // setUpHTTPTunnel will create a socket tunnel via HTTP CONNECT method
-func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, user *protocol.MemoryUser, dialer internet.Dialer, header []*Header, firstPayload []byte) (net.Conn, error) {
+func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, user *protocol.MemoryUser, header []*Header, firstPayload []byte) (net.Conn, error) {
 	req := &http.Request{
 		Method: http.MethodConnect,
 		URL:    &url.URL{Host: target},
@@ -322,10 +219,7 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 	}
 
 	if user != nil && user.Account != nil {
-		account, ok := user.Account.(*Account)
-		if !ok {
-			return nil, errors.New("invalid HTTP account type")
-		}
+		account := user.Account.(*Account)
 		auth := account.GetUsername() + ":" + account.GetPassword()
 		req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(auth)))
 	}
@@ -336,115 +230,101 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 	utils.TryDefaultHeadersWith(req.Header, "nav")
 
 	connectHTTP1 := func(rawConn net.Conn) (net.Conn, error) {
+		defer context.AfterFunc(ctx, func() { _ = rawConn.Close() })()
 		req.Header.Set("Proxy-Connection", "Keep-Alive")
-		clearDeadline := setConnectDeadline(rawConn, ctx)
-		defer clearDeadline()
 
-		if err := req.Write(rawConn); err != nil {
+		err := req.Write(rawConn)
+		if err != nil {
 			rawConn.Close()
 			return nil, err
 		}
 
-		br := bufioReaderPool.Get().(*bufio.Reader)
-		br.Reset(rawConn)
-
-		resp, err := http.ReadResponse(br, req)
+		reader := bufio.NewReader(rawConn)
+		resp, err := http.ReadResponse(reader, req)
 		if err != nil {
 			rawConn.Close()
-			bufioReaderPool.Put(br)
 			return nil, err
 		}
 		defer resp.Body.Close()
 
 		if resp.StatusCode != http.StatusOK {
 			rawConn.Close()
-			bufioReaderPool.Put(br)
 			return nil, errors.New("Proxy responded with non 200 code: " + resp.Status)
 		}
-
 		// Tunneled bytes (e.g. a server-first greeting) may arrive in the same read as the 200 response.
-		if br.Buffered() > 0 {
-			return &BufferedConn{Conn: rawConn, r: br}, nil
+		if n := reader.Buffered(); n > 0 {
+			early, _ := reader.Peek(n)
+			return &earlyDataConn{Conn: rawConn, early: early}, nil
 		}
-
-		bufioReaderPool.Put(br)
 		return rawConn, nil
 	}
 
-	connectHTTP2 := func(rawConn net.Conn, h2clientConn *http2.ClientConn, sharedConn bool) (net.Conn, error) {
-		if !sharedConn {
-			clearDeadline := setConnectDeadline(rawConn, ctx)
-			defer clearDeadline()
-		}
-
+	connectHTTP2 := func(rawConn net.Conn, h2clientConn *http2.ClientConn) (net.Conn, error) {
 		pr, pw := io.Pipe()
-		h2Req := req.Clone(context.Background())
-		h2Req.Body = pr
+		req.Body = pr
 
-		payloadWriteErr := make(chan error, 1)
-		if len(firstPayload) > 0 {
-			go func() {
-				_, err := pw.Write(firstPayload)
-				payloadWriteErr <- err
-			}()
-		} else {
-			payloadWriteErr <- nil
-		}
+		var pErr error
+		var wg sync.WaitGroup
+		wg.Add(1)
 
-		resp, err := h2clientConn.RoundTrip(h2Req)
+		go func() {
+			_, pErr = pw.Write(firstPayload)
+			wg.Done()
+		}()
+
+		resp, err := h2clientConn.RoundTrip(req.WithContext(ctx))
 		if err != nil {
-			_ = pw.CloseWithError(err)
-			<-payloadWriteErr
+			_ = pr.CloseWithError(err)
+			_ = pw.Close()
 			return nil, err
 		}
 
-		if err := <-payloadWriteErr; err != nil {
-			_ = pw.CloseWithError(err)
-			_ = resp.Body.Close()
-			return nil, err
+		wg.Wait()
+		if pErr != nil {
+			rawConn.Close()
+			return nil, pErr
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			_ = pw.Close()
-			_ = resp.Body.Close()
+			rawConn.Close()
 			return nil, errors.New("Proxy responded with non 200 code: " + resp.Status)
 		}
 		return newHTTP2Conn(rawConn, pw, resp.Body), nil
 	}
 
-	if cachedConn, found := loadCachedH2Conn(dest); found {
+	c.cachedH2Mu.Lock()
+	cachedConn := c.cachedH2
+	c.cachedH2Mu.Unlock()
+
+	if cachedConn != nil {
 		rc, cc := cachedConn.rawConn, cachedConn.h2Conn
-		if cc != nil && cc.CanTakeNewRequest() {
-			proxyConn, err := connectHTTP2(rc, cc, true)
+		if cc.CanTakeNewRequest() {
+			proxyConn, err := connectHTTP2(rc, cc)
 			if err != nil {
-				evictCachedH2Conn(dest, cachedConn)
-			} else {
-				return proxyConn, nil
+				return nil, err
 			}
-		} else if cc == nil || cc.State().Closed || cc.State().Closing {
-			evictCachedH2Conn(dest, cachedConn)
+
+			return proxyConn, nil
 		}
 	}
 
-	connectCtx, cancel := withConnectTimeout(ctx)
-	defer cancel()
-
-	rawConn, err := dialer.Dial(connectCtx, dest)
+	rawConn, err := c.parent.Transport.Dial(ctx, dest)
 	if err != nil {
 		return nil, err
 	}
+	rawConn = c.parent.WrapStatConn(rawConn)
 
 	iConn := stat.TryUnwrapStatsConn(rawConn)
 
 	nextProto := ""
 	if tlsConn, ok := iConn.(*tls.Conn); ok {
-		if err := tlsConn.HandshakeContext(connectCtx); err != nil {
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			rawConn.Close()
 			return nil, err
 		}
 		nextProto = tlsConn.ConnectionState().NegotiatedProtocol
 	} else if tlsConn, ok := iConn.(*tls.UConn); ok {
-		if err := tlsConn.HandshakeContext(connectCtx); err != nil {
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			rawConn.Close()
 			return nil, err
 		}
@@ -462,16 +342,23 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 			return nil, err
 		}
 
-		proxyConn, err := connectHTTP2(rawConn, h2clientConn, false)
+		proxyConn, err := connectHTTP2(rawConn, h2clientConn)
 		if err != nil {
-			retireH2Conn(h2Conn{rawConn: rawConn, h2Conn: h2clientConn})
+			rawConn.Close()
 			return nil, err
 		}
 
-		storeCachedH2Conn(dest, h2Conn{
+		c.cachedH2Mu.Lock()
+		if c.closed {
+			c.cachedH2Mu.Unlock()
+			_ = h2clientConn.Close()
+			return nil, context.Canceled
+		}
+		c.cachedH2 = &h2Conn{
 			rawConn: rawConn,
 			h2Conn:  h2clientConn,
-		})
+		}
+		c.cachedH2Mu.Unlock()
 
 		return proxyConn, err
 	default:
@@ -502,38 +389,17 @@ func (h *http2Conn) Close() error {
 	return h.out.Close()
 }
 
-// BufferedConn preserves already-read bytes from CONNECT response parsing.
-type BufferedConn struct {
+// earlyDataConn returns the bytes read ahead together with the CONNECT response before reading from Conn.
+type earlyDataConn struct {
 	net.Conn
-	r *bufio.Reader
+	early []byte
 }
 
-func (c *BufferedConn) releaseReader() {
-	if c.r != nil {
-		bufioReaderPool.Put(c.r)
-		c.r = nil
+func (c *earlyDataConn) Read(p []byte) (int, error) {
+	if len(c.early) > 0 {
+		n := copy(p, c.early)
+		c.early = c.early[n:]
+		return n, nil
 	}
-}
-
-func (c *BufferedConn) Read(p []byte) (int, error) {
-	if c.r == nil {
-		return c.Conn.Read(p)
-	}
-
-	n, err := c.r.Read(p)
-	if c.r.Buffered() == 0 {
-		c.releaseReader()
-	}
-	if err == io.EOF {
-		if n > 0 {
-			return n, nil
-		}
-		return c.Conn.Read(p)
-	}
-	return n, err
-}
-
-func (c *BufferedConn) Close() error {
-	c.releaseReader()
-	return c.Conn.Close()
+	return c.Conn.Read(p)
 }
