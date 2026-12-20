@@ -146,27 +146,33 @@ func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSet
 	transportConfig := streamSettings.ProtocolSettings.(*Config)
 
 	dialContext := func(ctxInner context.Context) (net.Conn, error) {
-		conn, err := streamSettings.FinalMask.DialTCP(ctxInner, dest)
-		if err != nil {
-			return nil, err
-		}
-
-		if realityConfig != nil {
-			return reality.UClient(conn, realityConfig, ctxInner, dest)
-		}
-
-		if gotlsConfig != nil {
-			if fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint); fingerprint != nil {
-				conn = tls.UClient(conn, gotlsConfig, fingerprint)
-				if err := conn.(*tls.UConn).HandshakeContext(ctxInner); err != nil {
+		return dialStreamWithQuality(ctxInner, streamSettings.OutboundQuality, func(ctxDial context.Context) (net.Conn, error) {
+			rawConn, err := streamSettings.FinalMask.DialTCP(ctxDial, dest)
+			if err != nil {
+				return nil, err
+			}
+			conn := rawConn
+			if realityConfig != nil {
+				conn, err = reality.UClient(rawConn, realityConfig, ctxDial, dest)
+				if err != nil {
+					_ = rawConn.Close()
 					return nil, err
 				}
-			} else {
-				conn = tls.Client(conn, gotlsConfig)
+				return conn, nil
 			}
-		}
-
-		return conn, nil
+			if gotlsConfig != nil {
+				if fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint); fingerprint != nil {
+					conn = tls.UClient(rawConn, gotlsConfig, fingerprint)
+				} else {
+					conn = tls.Client(rawConn, gotlsConfig)
+				}
+				if err := conn.(tls.Interface).HandshakeContext(ctxDial); err != nil {
+					_ = rawConn.Close()
+					return nil, err
+				}
+			}
+			return conn, nil
+		})
 	}
 
 	var keepAlivePeriod time.Duration
@@ -216,7 +222,7 @@ func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSet
 			QUICConfig:      quicConfig,
 			TLSClientConfig: gotlsConfig,
 			Dial: func(ctx context.Context, addr string, tlsCfg *gotls.Config, cfg *quic.Config) (_ *quic.Conn, dialErr error) {
-				quality := beginQUICQuality(streamSettings.OutboundQuality)
+				quality := beginQUICQuality(streamSettings.OutboundQuality, cfg != nil && cfg.KeepAlivePeriod > 0)
 				defer func() {
 					if dialErr != nil {
 						quality.failed(dialErr)
@@ -345,6 +351,18 @@ func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connectio
 	if err != nil {
 		return nil, err
 	}
+	freshProbe := extension.IsFreshQualityProbe(ctx)
+	var httpClient2 DialerClient
+	cleanupFresh := true
+	defer func() {
+		if !cleanupFresh || !freshProbe {
+			return
+		}
+		common.Close(httpClient)
+		if httpClient2 != nil && httpClient2 != httpClient {
+			common.Close(httpClient2)
+		}
+	}()
 
 	mode := transportConfiguration.Mode
 	if mode == "" || mode == "auto" {
@@ -365,7 +383,7 @@ func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connectio
 	errors.LogInfo(ctx, fmt.Sprintf("XHTTP is dialing to %s, mode %s, HTTP version %s, host %s", dest, mode, httpVersion, requestURL.Host))
 
 	requestURL2 := requestURL
-	httpClient2 := httpClient
+	httpClient2 = httpClient
 	xmuxClient2 := xmuxClient
 	if transportConfiguration.DownloadSettings != nil {
 		d.mu.Lock()
@@ -462,6 +480,7 @@ func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connectio
 		if err != nil { // browser dialer only
 			return nil, err
 		}
+		cleanupFresh = false
 		return stat.Connection(&conn), nil
 	} else { // stream-down
 		if xmuxClient2 != nil {
@@ -480,6 +499,7 @@ func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connectio
 		if err != nil { // browser dialer only
 			return nil, err
 		}
+		cleanupFresh = false
 		return stat.Connection(&conn), nil
 	}
 
@@ -551,6 +571,9 @@ func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connectio
 						buf.ReleaseMulti(remainder)
 						errors.LogInfoInner(ctx, err, "failed to get upload client")
 						uploadPipeReader.Interrupt()
+						if wrc, ok := conn.reader.(*WaitReadCloser); ok && wrc.reader.Load() == nil {
+							wrc.Fail(err)
+						}
 						return
 					}
 				}
@@ -567,6 +590,9 @@ func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connectio
 					if err != nil {
 						errors.LogInfoInner(ctx, err, "failed to send upload")
 						uploadPipeReader.Interrupt()
+						if wrc, ok := conn.reader.(*WaitReadCloser); ok && wrc.reader.Load() == nil {
+							wrc.Fail(err)
+						}
 						doSplit.Store(false)
 					}
 				}(dynamicHTTPClient)
@@ -578,6 +604,7 @@ func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connectio
 		}
 	}()
 
+	cleanupFresh = false
 	return stat.Connection(&conn), nil
 }
 

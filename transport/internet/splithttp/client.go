@@ -82,14 +82,22 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 				errors.LogInfoInner(ctx, err, "failed to "+method+" "+url)
 			}
 			gotConn.Close()
-			common.Close(body)
-			wrc.Close()
+			closeBodyWithError(body, err)
+			wrc.(*WaitReadCloser).Fail(err)
 			return
 		}
-		if resp.StatusCode != 200 && !uploadOnly {
-			errors.LogInfo(ctx, "unexpected status ", resp.StatusCode)
+		if resp.StatusCode != 200 {
+			if !uploadOnly {
+				errors.LogInfo(ctx, "unexpected status ", resp.StatusCode)
+			}
+			statusErr := errors.New("unexpected status ", resp.StatusCode)
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close() // if it is called immediately, the upload will be interrupted also
+			closeBodyWithError(body, statusErr)
+			wrc.(*WaitReadCloser).Fail(statusErr)
+			return
 		}
-		if resp.StatusCode != 200 || uploadOnly { // stream-up
+		if uploadOnly { // stream-up
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close() // if it is called immediately, the upload will be interrupted also
 			common.Close(body)
@@ -205,10 +213,19 @@ func (c *DefaultDialerClient) Close() error {
 	return nil
 }
 
+func closeBodyWithError(body io.Reader, err error) {
+	if pr, ok := body.(interface{ CloseWithError(error) error }); ok && err != nil {
+		_ = pr.CloseWithError(err)
+		return
+	}
+	common.Close(body)
+}
+
 type WaitReadCloser struct {
 	wait   *done.Instance
 	cancel context.CancelFunc
 	reader atomic.Pointer[io.ReadCloser]
+	err    atomic.Pointer[error]
 }
 
 func (w *WaitReadCloser) Set(rc io.ReadCloser) {
@@ -221,11 +238,21 @@ func (w *WaitReadCloser) Set(rc io.ReadCloser) {
 	w.wait.Close()
 }
 
+func (w *WaitReadCloser) Fail(err error) {
+	if err != nil {
+		w.err.CompareAndSwap(nil, &err)
+	}
+	_ = w.Close()
+}
+
 func (w *WaitReadCloser) Read(b []byte) (int, error) {
 	rc := w.reader.Load()
 	if rc == nil {
 		<-w.wait.Wait()
 		if rc = w.reader.Load(); rc == nil {
+			if ep := w.err.Load(); ep != nil && *ep != nil {
+				return 0, *ep
+			}
 			return 0, io.ErrClosedPipe
 		}
 	}

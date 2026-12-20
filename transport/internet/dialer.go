@@ -200,9 +200,12 @@ func checkAddressPortStrategy(ctx context.Context, dest net.Destination, sockopt
 }
 
 // access log 需要等到底层真正拨号成功后，才能可靠判断出口走的是 v4 还是 v6。
-func recordAccessLogOnDialSuccess(ctx context.Context, conn net.Conn, err error) (net.Conn, error) {
+// UDP 仅在本地创建无连接套接字，没有远端握手确认，不能记作拨号成功信号。
+func recordAccessLogOnDialSuccess(ctx context.Context, network net.Network, conn net.Conn, err error) (net.Conn, error) {
 	if err == nil && conn != nil {
-		session.SubmitOutboundDialSuccessToOriginator(ctx)
+		if network != net.Network_UDP {
+			session.SubmitOutboundDialSuccessToOriginator(ctx)
+		}
 		clog.RecordAccessMessageFromContextWithEgress(ctx, conn.RemoteAddr())
 	}
 	return conn, err
@@ -227,7 +230,7 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 	}
 	if sockopt == nil {
 		conn, err := effectiveSystemDialer.Dial(ctx, src, dest, sockopt)
-		return recordAccessLogOnDialSuccess(ctx, conn, err)
+		return recordAccessLogOnDialSuccess(ctx, dest.Network, conn, err)
 	}
 
 	if newDest, err := checkAddressPortStrategy(ctx, dest, sockopt); err == nil && newDest != nil {
@@ -252,7 +255,7 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 			errors.LogInfo(ctx, "replace destination with "+dest.String())
 		} else {
 			conn, err := TcpRaceDial(ctx, src, ips, dest.Port, sockopt, dest.Address.String())
-			return recordAccessLogOnDialSuccess(ctx, conn, err)
+			return recordAccessLogOnDialSuccess(ctx, dest.Network, conn, err)
 		}
 	}
 
@@ -268,7 +271,7 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 	}
 
 	conn, err := effectiveSystemDialer.Dial(ctx, src, dest, sockopt)
-	return recordAccessLogOnDialSuccess(ctx, conn, err)
+	return recordAccessLogOnDialSuccess(ctx, dest.Network, conn, err)
 }
 
 func InitSystemDialer(dc dns.Client, om outbound.Manager) {

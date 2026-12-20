@@ -262,3 +262,102 @@ func TestQualityFailureStagesDoNotCombine(t *testing.T) {
 		t.Fatal("reused probe interrupted handshake failure streak")
 	}
 }
+
+func TestQualityDelayedLossAcrossBucketsAndClamp(t *testing.T) {
+	s, now, reporter := qualityTestStore(t)
+	sample := extension.TransportQualitySample{SmoothedRTT: 40 * time.Millisecond, LatestRTT: 40 * time.Millisecond}
+	reporter.ReportTransport(extension.TransportQualityEvent{ID: 1, Kind: extension.TransportQualityStarted})
+	reporter.ReportTransport(extension.TransportQualityEvent{ID: 1, Kind: extension.TransportQualityAttached, Stats: func() extension.TransportQualitySample { return sample }})
+
+	*now = now.Add(extension.QualityInterval)
+	sample.PacketsSent += 100
+	sample.PacketsRead += 90
+	s.sample()
+
+	// 下一 5s 桶发送极少，但收到前一批包的延迟判失；应保留该批 20 个丢包而不是当异常丢弃。
+	*now = now.Add(extension.QualityInterval)
+	sample.PacketsSent += 2
+	sample.PacketsRead += 5
+	sample.PacketsLost += 20
+	s.sample()
+
+	q := qualityTestSnapshot(t, s)
+	if q.Loss.Sent != 102 || q.Loss.Lost != 20 {
+		t.Fatalf("delayed cross-bucket loss was lost: %+v", q.Loss)
+	}
+
+	// 仅保留第二个桶（首桶滚出 60s 窗口）时，聚合后 Lost 不得超过总 Sent。
+	*now = now.Add(56 * time.Second)
+	q = qualityTestSnapshot(t, s)
+	if q.Loss.Sent != 2 || q.Loss.Lost != 2 {
+		t.Fatalf("expected aggregated loss to clamp at total sent, got %+v", q.Loss)
+	}
+}
+
+func TestQualitySnapshotCacheRefreshesTimeAndClearsCleanReason(t *testing.T) {
+	s, now, _ := qualityTestStore(t)
+	s.RecordProbe(s.BeginProbe("line-a", 2*time.Minute), 30*time.Millisecond, false, "")
+	s.RecordProbe(s.BeginProbe("line-a", 2*time.Minute), 0, true, "HTTP 502")
+	*now = now.Add(extension.QualityInterval)
+	s.RecordProbe(s.BeginProbe("line-a", 2*time.Minute), 0, true, "HTTP 502")
+	if q := qualityTestSnapshot(t, s); q.State != extension.QualityUnavailable || q.Reason == "" {
+		t.Fatalf("expected unavailable with reason, got %+v", q)
+	}
+
+	for i := 0; i < 3; i++ {
+		*now = now.Add(extension.QualityInterval)
+		s.RecordProbe(s.BeginProbe("line-a", 2*time.Minute), 30*time.Millisecond, false, "")
+	}
+	// 推进超过 120s 失败窗口后做一次健康探测，确认恢复且窗口内无失败时清空 Reason。
+	*now = now.Add(2*time.Minute + extension.QualityInterval)
+	s.RecordProbe(s.BeginProbe("line-a", 2*time.Minute), 30*time.Millisecond, false, "")
+	first := s.Snapshot()
+	if len(first.Outbounds) != 1 || first.Outbounds[0].State != extension.QualityAvailable || first.Outbounds[0].Reason != "" {
+		t.Fatalf("expected clean recovery to clear stale reason, got %+v", first.Outbounds)
+	}
+
+	// 同一 5s epoch 内命中缓存时，Time 应刷新为最新读取时间。
+	*now = now.Add(time.Second)
+	cached := s.Snapshot()
+	if !cached.Time.Equal(*now) {
+		t.Fatalf("expected cached snapshot Time=%v, got %v", *now, cached.Time)
+	}
+}
+
+func TestQualityRecordSignalForNonTransportOutbound(t *testing.T) {
+	s, now, reporter := qualityTestStore(t)
+	// line-a 已有 transport reporter，业务信号应被忽略以免重复计账。
+	s.RecordProbe(s.BeginProbe("line-a", time.Minute), 40*time.Millisecond, false, "")
+	reporter.ReportTransport(extension.TransportQualityEvent{ID: 1, Kind: extension.TransportQualityStarted})
+	reporter.ReportTransport(extension.TransportQualityEvent{ID: 1, Kind: extension.TransportQualityHandshake, Duration: 20 * time.Millisecond})
+	s.RecordSignal(&extension.OutboundSignal{OutboundTag: "line-a", Kind: extension.OutboundSignalDialFailure, Reason: "dial failed"})
+	*now = now.Add(extension.QualityInterval)
+	s.RecordSignal(&extension.OutboundSignal{OutboundTag: "line-a", Kind: extension.OutboundSignalDialFailure, Reason: "dial failed"})
+
+	// line-b 无 transport reporter，业务失败在同一 5s epoch 去重，跨 2 个 epoch 后标为 unavailable。
+	s.RecordProbe(s.BeginProbe("line-b", time.Minute), 40*time.Millisecond, false, "")
+	for i := 0; i < 5; i++ {
+		s.RecordSignal(&extension.OutboundSignal{OutboundTag: "line-b", Kind: extension.OutboundSignalDialFailure, Reason: "tcp refused"})
+	}
+	find := func(tag string) extension.OutboundQuality {
+		for _, item := range s.Snapshot().Outbounds {
+			if item.Tag == tag {
+				return item
+			}
+		}
+		t.Fatalf("missing outbound %s", tag)
+		return extension.OutboundQuality{}
+	}
+	if a := find("line-a"); a.State != extension.QualityAvailable {
+		t.Fatalf("expected transport-reported outbound to ignore RecordSignal, got %+v", a)
+	}
+	if b := find("line-b"); b.State != extension.QualitySuspect {
+		t.Fatalf("expected same-epoch failures to stay suspect, got %+v", b)
+	}
+
+	*now = now.Add(extension.QualityInterval)
+	s.RecordSignal(&extension.OutboundSignal{OutboundTag: "line-b", Kind: extension.OutboundSignalDialFailure, Reason: "tcp refused"})
+	if b := find("line-b"); b.State != extension.QualityUnavailable {
+		t.Fatalf("expected second distinct epoch failure to mark unavailable, got %+v", b)
+	}
+}

@@ -190,26 +190,25 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
 					return
 				}
 				errors.LogDebug(ctx, "checking ", handler)
-				probeCtx := ctx
+				probeCtx := extension.WithProbeContext(ctx)
 				var qualityProbe observatory.QualityProbe
 				if h.quality != nil {
 					ttl := h.Settings.Interval*time.Duration(h.Settings.SamplingCount)*2 + h.Settings.Timeout
 					qualityProbe = h.quality.BeginProbe(handler, ttl)
 					if qualityProbe.FreshConnection {
-						probeCtx = extension.FreshQualityProbe(ctx)
+						probeCtx = extension.FreshQualityProbe(probeCtx)
 					}
 				}
+				start := time.Now()
 				delay, status, err := client.MeasureDelay(probeCtx, h.Settings.HttpMethod)
-				if h.quality != nil {
-					failed, reason := err != nil, ""
-					if err != nil {
-						reason = err.Error()
-					} else if status < 200 || status >= 300 {
-						failed, reason = true, fmt.Sprintf("healthcheck returned HTTP %d", status)
-					}
-					h.quality.RecordProbe(qualityProbe, delay, failed, reason)
-				}
 				if err == nil {
+					if h.quality != nil {
+						failed, reason := false, ""
+						if status < 200 || status >= 300 {
+							failed, reason = true, fmt.Sprintf("healthcheck returned HTTP %d", status)
+						}
+						h.quality.RecordProbe(qualityProbe, delay, failed, reason)
+					}
 					ch <- &rtt{
 						handler: handler,
 						value:   delay,
@@ -226,6 +225,9 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
 						value:   0,
 					}
 					return
+				}
+				if h.quality != nil {
+					h.quality.RecordProbe(qualityProbe, time.Since(start), true, err.Error())
 				}
 				errors.LogWarning(ctx, fmt.Sprintf(
 					"error ping %s with %s: %s",

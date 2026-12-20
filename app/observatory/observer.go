@@ -29,6 +29,7 @@ type Observer struct {
 
 	statusLock sync.Mutex
 	status     []*OutboundStatus
+	timestamps map[string]int64
 	overlay    *runtimeFeedbackOverlay
 	monitored  map[string]struct{}
 	quality    *QualityStore
@@ -48,11 +49,16 @@ func (o *Observer) ReportOutboundSignal(signal *extension.OutboundSignal) {
 		return
 	}
 	o.statusLock.Lock()
-	defer o.statusLock.Unlock()
 	if !o.monitoredTagLocked(signal.OutboundTag) {
+		o.statusLock.Unlock()
 		return
 	}
-	o.overlay.applyWithStatus(signal, o.statusForTagLocked(signal.OutboundTag), 0)
+	base := o.statusForTagLocked(signal.OutboundTag)
+	o.overlay.applyWithStatus(signal, base, outboundStatusTimestamp(base, o.timestamps))
+	o.statusLock.Unlock()
+	if o.quality != nil {
+		o.quality.RecordSignal(signal)
+	}
 }
 
 func (o *Observer) EnableOutboundQuality() {
@@ -175,6 +181,11 @@ func (o *Observer) clearRemovedOutbounds(outbounds []string) {
 		}
 	}
 	o.status = pruned
+	for tag := range o.timestamps {
+		if !slices.Contains(outbounds, tag) {
+			delete(o.timestamps, tag)
+		}
+	}
 	o.overlay.prune(outbounds)
 }
 
@@ -209,23 +220,28 @@ func (o *Observer) monitoredTagLocked(tag string) bool {
 	return ok
 }
 
+func (o *Observer) probeQualityTTL() time.Duration {
+	interval := time.Duration(o.config.ProbeInterval)
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	period := interval + 5*time.Second
+	if !o.config.EnableConcurrency {
+		if tags, ok := o.currentObservedOutbounds(); ok {
+			period *= time.Duration(max(1, len(tags)))
+		}
+	}
+	return 2 * period
+}
+
 func (o *Observer) probe(outbound string) ProbeResult {
 	errorCollectorForRequest := newErrorCollector()
 	probeCtx, cancel := context.WithTimeout(o.ctx, time.Second*5)
 	defer cancel()
+	probeCtx = extension.WithProbeContext(probeCtx)
 	var qualityProbe QualityProbe
 	if o.quality != nil {
-		interval := time.Duration(o.config.ProbeInterval)
-		if interval <= 0 {
-			interval = 10 * time.Second
-		}
-		period := interval + 5*time.Second
-		if !o.config.EnableConcurrency {
-			if tags, ok := o.currentObservedOutbounds(); ok {
-				period *= time.Duration(max(1, len(tags)))
-			}
-		}
-		qualityProbe = o.quality.BeginProbe(outbound, 2*period)
+		qualityProbe = o.quality.BeginProbe(outbound, o.probeQualityTTL())
 		if qualityProbe.FreshConnection {
 			probeCtx = extension.FreshQualityProbe(probeCtx)
 		}
@@ -310,7 +326,12 @@ func (o *Observer) updateStatusForResult(outbound string, result *ProbeResult) {
 		o.status = append(o.status, status)
 	}
 
-	status.LastTryTime = time.Now().Unix()
+	now := time.Now()
+	status.LastTryTime = now.Unix()
+	if o.timestamps == nil {
+		o.timestamps = make(map[string]int64)
+	}
+	o.timestamps[outbound] = now.UnixNano()
 	status.OutboundTag = outbound
 	status.Alive = result.Alive
 	if result.Alive {
@@ -324,25 +345,7 @@ func (o *Observer) updateStatusForResult(outbound string, result *ProbeResult) {
 }
 
 func (o *Observer) snapshotObservationStatusLocked() []*OutboundStatus {
-	result := make([]*OutboundStatus, 0, len(o.status)+len(o.overlay.statusByTag))
-	seen := make(map[string]struct{}, len(o.status))
-	for _, status := range o.status {
-		if status == nil {
-			continue
-		}
-		merged := o.overlay.applyToStatus(status, nil)
-		result = append(result, merged)
-		seen[merged.OutboundTag] = struct{}{}
-	}
-	for tag := range o.overlay.statusByTag {
-		if _, found := seen[tag]; found {
-			continue
-		}
-		if synthetic := o.overlay.synthesize(tag); synthetic != nil {
-			result = append(result, synthetic)
-		}
-	}
-	return result
+	return o.overlay.merge(o.status, o.timestamps)
 }
 
 func (o *Observer) findStatusLocationLockHolderOnly(outbound string) int {
@@ -370,6 +373,7 @@ func New(ctx context.Context, config *Config, outboundManager outbound.Manager, 
 		cancel:     cancel,
 		ohm:        outboundManager,
 		dispatcher: dispatcher,
+		timestamps: make(map[string]int64),
 		overlay:    newRuntimeFeedbackOverlay(),
 		quality:    NewQualityStore(config.SubjectSelector),
 	}

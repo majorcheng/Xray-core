@@ -2,7 +2,6 @@ package observatory
 
 import (
 	"math"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -11,9 +10,11 @@ import (
 )
 
 const (
-	qualityRecentBuckets  = 12
-	qualityHistoryBuckets = 132
-	qualityProbeSamples   = 20
+	qualityRecentBuckets          = 12
+	qualityHistoryBuckets         = 132
+	qualityProbeSamples           = 20
+	qualityConnectFailureWindow   = 25 * time.Second
+	qualityTransportFailureWindow = 10 * time.Second
 )
 
 type qualityMoments struct {
@@ -109,10 +110,11 @@ func (h *qualityHealth) record(now time.Time, epoch int64, failed bool, consecut
 }
 
 type qualityConnection struct {
-	stats     func() extension.TransportQualitySample
-	previous  extension.TransportQualitySample
-	handshake bool
-	peer      string
+	stats              func() extension.TransportQualitySample
+	previous           extension.TransportQualitySample
+	handshake          bool
+	skipConnectLatency bool
+	peer               string
 }
 
 type qualityProbeSample struct {
@@ -124,6 +126,7 @@ type qualityProbeSample struct {
 type outboundQualityState struct {
 	generation                                  uint64
 	reporter                                    bool
+	hasTransportReporter                        bool
 	version                                     uint64
 	updated                                     time.Time
 	reason                                      string
@@ -310,8 +313,9 @@ func (r *qualityReporter) ReportTransport(event extension.TransportQualityEvent)
 		return
 	}
 	now := s.now()
+	v.hasTransportReporter = true
 	if event.Kind == extension.TransportQualityStarted {
-		v.connections[event.ID] = &qualityConnection{}
+		v.connections[event.ID] = &qualityConnection{skipConnectLatency: event.SkipConnectLatency}
 		return
 	}
 	c := v.connections[event.ID]
@@ -326,11 +330,13 @@ func (r *qualityReporter) ReportTransport(event extension.TransportQualityEvent)
 			return
 		}
 		c.handshake = true
-		v.bucket(now).connect.add(now, event.Duration, false)
+		if !c.skipConnectLatency {
+			v.bucket(now).connect.add(now, event.Duration, false)
+		}
 		if v.connectHealth.down || v.connectHealth.failures > 0 {
 			s.cacheDirty = true
 		}
-		v.connectHealth.record(now, qualityEpoch(now), false, 10*time.Second)
+		v.connectHealth.record(now, qualityEpoch(now), false, qualityConnectFailureWindow)
 		s.changed(v, now)
 	case extension.TransportQualityClosed:
 		if event.Sample != nil {
@@ -343,17 +349,54 @@ func (r *qualityReporter) ReportTransport(event extension.TransportQualityEvent)
 			if event.Failed {
 				b.failed++
 				b.connectionFailureUpdated = now
-				v.transportHealth.record(now, qualityEpoch(now), true, 10*time.Second)
+				v.transportHealth.record(now, qualityEpoch(now), true, qualityTransportFailureWindow)
 			}
 		} else if event.Failed {
-			v.bucket(now).connect.add(now, 0, true)
-			v.connectHealth.record(now, qualityEpoch(now), true, 10*time.Second)
+			if !c.skipConnectLatency {
+				v.bucket(now).connect.add(now, 0, true)
+			}
+			v.connectHealth.record(now, qualityEpoch(now), true, qualityConnectFailureWindow)
 		}
 		if event.Failed {
 			s.cacheDirty = true
 			v.reason = event.Reason
 		}
 		if c.handshake || event.Failed {
+			s.changed(v, now)
+		}
+	}
+}
+
+// RecordSignal 为未接入物理连接 ReportTransport 的出站（如 MASQUE、HTTP、普通 TCP）
+// 提供按 5s 周期去重的业务故障快速感知；已接入物理连接上报的出站跳过，避免重复计数。
+func (s *QualityStore) RecordSignal(signal *extension.OutboundSignal) {
+	if signal == nil || signal.OutboundTag == "" || isGracefulCloseFailure(signal) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.enabled || s.closed || !s.matches(signal.OutboundTag) {
+		return
+	}
+	v := s.states[signal.OutboundTag]
+	if v == nil {
+		v = s.newStateLocked(signal.OutboundTag)
+	}
+	if v.hasTransportReporter {
+		return
+	}
+	now := s.now()
+	epoch := qualityEpoch(now)
+	switch signal.Kind {
+	case extension.OutboundSignalDialFailure, extension.OutboundSignalPreRelayProxyFailure:
+		v.transportHealth.record(now, epoch, true, 0)
+		v.reason = signal.Reason
+		s.cacheDirty = true
+		s.changed(v, now)
+	case extension.OutboundSignalRelaySuccess:
+		if v.transportHealth.failures > 0 || v.transportHealth.down {
+			v.transportHealth.record(now, epoch, false, 0)
+			s.cacheDirty = true
 			s.changed(v, now)
 		}
 	}
@@ -386,7 +429,7 @@ func (s *QualityStore) RecordProbe(probe QualityProbe, elapsed time.Duration, fa
 	v.probeHealth.record(now, qualityEpoch(now), failed, 0)
 	if !failed {
 		// 本地 healthcheck 往返可验证已建立的传输路径，不能验证新握手能力。
-		v.transportHealth.record(now, qualityEpoch(now), false, 10*time.Second)
+		v.transportHealth.record(now, qualityEpoch(now), false, qualityTransportFailureWindow)
 	}
 	s.cacheDirty = true
 	if failed {
@@ -443,156 +486,13 @@ func (s *QualityStore) addSampleLocked(v *outboundQualityState, c *qualityConnec
 		b.rtt.add(now, next.SmoothedRTT, false)
 		b.rtt.variation += float64(next.RTTDeviation)
 	}
-	if next.PacketsLost < previous.PacketsLost || next.BytesLost < previous.BytesLost || next.BytesSent < previous.BytesSent {
+	if next.PacketsLost < previous.PacketsLost || next.BytesLost < previous.BytesLost || next.BytesSent < previous.BytesSent || next.PacketsLost > next.PacketsSent {
 		b.corrected = true
-	} else if lost := next.PacketsLost - previous.PacketsLost; sent > 0 && lost <= sent {
+	} else if lost := next.PacketsLost - previous.PacketsLost; sent > 0 || lost > 0 {
+		// QUIC 丢包常跨 5s 桶延迟确认，只要连接总计数单调合法就如实记入当前桶，由 60s 窗口汇总后再限制比率。
 		b.sent += sent
 		b.lost += lost
 		b.lossUpdated = now
-	} else if lost > 0 {
-		b.corrected = true
 	}
 	s.changed(v, now)
-}
-
-func (s *QualityStore) Snapshot() extension.OutboundQualitySnapshot {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now()
-	epoch := qualityEpoch(now)
-	if !s.cacheDirty && s.cached.Epoch == epoch && now.Before(s.cacheUntil) && !s.cached.Time.IsZero() {
-		return s.cached
-	}
-	cacheUntil := qualityEpochEnd(now)
-	result := extension.OutboundQualitySnapshot{Time: now, Epoch: epoch, Version: s.sequence}
-	for tag, v := range s.states {
-		q := extension.OutboundQuality{Tag: tag, Generation: v.generation, Version: v.version, Updated: v.updated, Reason: v.reason, State: extension.QualityUnknown}
-		var probes, rtt, connect, baselineRTT, baselineConnect qualityMoments
-		var recentProbes []qualityProbeSample
-		for _, p := range v.probes {
-			if !p.at.IsZero() && now.Sub(p.at) <= v.probeTTL {
-				probes.add(p.at, p.duration, p.failed)
-				recentProbes = append(recentProbes, p)
-			}
-		}
-		q.Probe = probes.snapshot(v.probeTTL)
-		sort.Slice(recentProbes, func(i, j int) bool { return recentProbes[i].at.After(recentProbes[j].at) })
-		var recentProbeMoments qualityMoments
-		for _, p := range recentProbes[:min(3, len(recentProbes))] {
-			recentProbeMoments.add(p.at, p.duration, p.failed)
-		}
-		recentProbe := recentProbeMoments.snapshot(0)
-		q.Probe.RecentMean, q.Probe.RecentDeviation = recentProbe.Mean, recentProbe.Deviation
-		probeEpochs := make(map[int64]struct{})
-		for _, p := range v.probes {
-			if !p.at.IsZero() && now.Sub(p.at) <= v.probeTTL {
-				probeEpochs[qualityEpoch(p.at)] = struct{}{}
-			}
-		}
-		q.Probe.Buckets = len(probeEpochs)
-		for _, p := range v.probes {
-			if !p.at.IsZero() && qualityEpoch(p.at) == qualityEpoch(q.Probe.Updated) {
-				q.Probe.RecentSamples++
-				if p.failed {
-					q.Probe.RecentFailures++
-				}
-			}
-		}
-		latestLossEpoch := int64(-1)
-		for _, b := range v.buckets {
-			age := epoch - b.epoch
-			if !b.used || age < 0 || age >= qualityHistoryBuckets {
-				continue
-			}
-			if age >= qualityRecentBuckets {
-				if b.lost == 0 && !b.corrected && b.connect.failures == 0 && b.failed == 0 {
-					baselineRTT.merge(b.rtt)
-					baselineConnect.merge(b.connect)
-				}
-				continue
-			}
-			rtt.merge(b.rtt)
-			connect.merge(b.connect)
-			if b.rtt.samples > 0 {
-				q.RTT.Buckets++
-			}
-			if b.connect.samples > 0 {
-				q.Connect.Buckets++
-			}
-			q.ClosedConnections += b.closed
-			q.FailedConnections += b.failed
-			if b.connectionFailureUpdated.After(q.ConnectionFailureUpdated) {
-				q.ConnectionFailureUpdated = b.connectionFailureUpdated
-			}
-			q.Loss.Sent += b.sent
-			q.Loss.Lost += b.lost
-			q.Loss.Corrected = q.Loss.Corrected || b.corrected
-			if b.sent > 0 {
-				q.Loss.Buckets++
-				if b.epoch > latestLossEpoch {
-					latestLossEpoch = b.epoch
-					q.Loss.RecentSent, q.Loss.RecentLost = b.sent, b.lost
-				}
-			}
-			if b.lossUpdated.After(q.Loss.Updated) {
-				q.Loss.Updated = b.lossUpdated
-			}
-		}
-		rttBuckets, connectBuckets := q.RTT.Buckets, q.Connect.Buckets
-		q.RTT = rtt.snapshot(qualityRecentBuckets * extension.QualityInterval)
-		q.RTT.Buckets = rttBuckets
-		q.Connect = connect.snapshot(qualityRecentBuckets * extension.QualityInterval)
-		q.Connect.Buckets = connectBuckets
-		for _, b := range v.buckets {
-			if !b.used {
-				continue
-			}
-			if b.epoch == qualityEpoch(q.RTT.Updated) {
-				recent := b.rtt.snapshot(0)
-				q.RTT.RecentSamples = b.rtt.samples
-				q.RTT.Latest = recent.Mean
-				q.RTT.RecentMean, q.RTT.RecentDeviation = recent.Mean, recent.Deviation
-			}
-			if b.epoch == qualityEpoch(q.Connect.Updated) {
-				q.Connect.RecentSamples, q.Connect.RecentFailures = b.connect.samples, b.connect.failures
-				if b.connect.samples > b.connect.failures {
-					recent := b.connect.snapshot(0)
-					q.Connect.Latest = recent.Mean
-					q.Connect.RecentMean, q.Connect.RecentDeviation = recent.Mean, recent.Deviation
-				}
-			}
-		}
-		rttBaseline, connectBaseline := baselineRTT.snapshot(0), baselineConnect.snapshot(0)
-		q.RTT.Baseline, q.RTT.BaselineDeviation = rttBaseline.Mean, rttBaseline.Deviation
-		q.Connect.Baseline, q.Connect.BaselineDeviation = connectBaseline.Mean, connectBaseline.Deviation
-		if v.probeHealth.down || v.connectHealth.down || v.transportHealth.down {
-			q.State = extension.QualityRecovering
-			if v.probeHealth.down && v.probeHealth.recovery == 0 || v.connectHealth.down && v.connectHealth.recovery == 0 || v.transportHealth.down && v.transportHealth.recovery == 0 {
-				q.State = extension.QualityUnavailable
-			}
-		} else if q.Probe.Samples > q.Probe.Failures && now.Before(q.Probe.FreshUntil) {
-			q.State = extension.QualityAvailable
-			if v.probeHealth.failures > 0 || v.connectHealth.failures > 0 && now.Sub(v.connectHealth.firstFailure) <= 10*time.Second || v.transportHealth.failures > 0 && now.Sub(v.transportHealth.firstFailure) <= 10*time.Second {
-				q.State = extension.QualitySuspect
-			}
-		}
-		cacheUntil = qualityCacheDeadline(now, cacheUntil, q.Probe.FreshUntil)
-		cacheUntil = qualityCacheDeadline(now, cacheUntil, q.RTT.FreshUntil)
-		cacheUntil = qualityCacheDeadline(now, cacheUntil, q.Connect.FreshUntil)
-		if !q.Loss.Updated.IsZero() {
-			cacheUntil = qualityCacheDeadline(now, cacheUntil, q.Loss.Updated.Add(time.Minute))
-		}
-		if !q.ConnectionFailureUpdated.IsZero() {
-			cacheUntil = qualityCacheDeadline(now, cacheUntil, q.ConnectionFailureUpdated.Add(time.Minute))
-		}
-		if !v.connectHealth.firstFailure.IsZero() {
-			cacheUntil = qualityCacheDeadline(now, cacheUntil, v.connectHealth.firstFailure.Add(10*time.Second))
-		}
-		if !v.transportHealth.firstFailure.IsZero() {
-			cacheUntil = qualityCacheDeadline(now, cacheUntil, v.transportHealth.firstFailure.Add(10*time.Second))
-		}
-		result.Outbounds = append(result.Outbounds, q)
-	}
-	s.cached, s.cacheDirty, s.cacheUntil = result, false, cacheUntil
-	return result
 }

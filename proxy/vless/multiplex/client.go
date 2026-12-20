@@ -61,7 +61,7 @@ func (c *Client) Dispatch(ctx context.Context, link *buf.Link) (bool, error) {
 		switch c.config.GetXudpProxyUDP443() {
 		case "reject", "":
 			proxy.DropUDP(ctx, link.Reader)
-			return true, errors.New("XUDP rejected UDP/443 traffic")
+			return true, session.MarkOutboundTargetOrCapabilityError(errors.New("XUDP rejected UDP/443 traffic"))
 		case "skip":
 			return false, nil
 		}

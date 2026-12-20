@@ -268,3 +268,70 @@ func TestObserverBusinessFailureCountsH3FrameError(t *testing.T) {
 		t.Fatalf("expected real h3 error to mark outbound dead, got %+v", result)
 	}
 }
+
+func TestObserverDialSuccessDoesNotResetFailureStreakOrResurrect(t *testing.T) {
+	observer := newMonitoredObserver()
+	observer.updateStatusForResult("proxy-a", &ProbeResult{Alive: true, Delay: 20})
+
+	observer.ReportOutboundSignal(&extension.OutboundSignal{OutboundTag: "proxy-a", Kind: extension.OutboundSignalPreRelayProxyFailure, Reason: "fail-1"})
+	observer.ReportOutboundSignal(&extension.OutboundSignal{OutboundTag: "proxy-a", Kind: extension.OutboundSignalDialSuccess})
+	observer.ReportOutboundSignal(&extension.OutboundSignal{OutboundTag: "proxy-a", Kind: extension.OutboundSignalDialSuccess})
+	observer.ReportOutboundSignal(&extension.OutboundSignal{OutboundTag: "proxy-a", Kind: extension.OutboundSignalPreRelayProxyFailure, Reason: "fail-2"})
+
+	result := observer.snapshotObservationStatusLocked()
+	if len(result) != 1 || result[0].Alive {
+		t.Fatalf("expected dial success not to clear failure streak, got %+v", result)
+	}
+
+	for i := 0; i < runtimeFeedbackRecoverThreshold+2; i++ {
+		observer.ReportOutboundSignal(&extension.OutboundSignal{OutboundTag: "proxy-a", Kind: extension.OutboundSignalDialSuccess})
+	}
+	result = observer.snapshotObservationStatusLocked()
+	if len(result) != 1 || result[0].Alive {
+		t.Fatalf("expected dial success not to resurrect dead outbound, got %+v", result)
+	}
+}
+
+func TestObserverNewProbeBetweenFailuresResetsStreakWithoutRead(t *testing.T) {
+	observer := newMonitoredObserver()
+	observer.updateStatusForResult("proxy-a", &ProbeResult{Alive: true, Delay: 20})
+
+	observer.ReportOutboundSignal(&extension.OutboundSignal{OutboundTag: "proxy-a", Kind: extension.OutboundSignalDialFailure, Reason: "fail-1"})
+	time.Sleep(2 * time.Millisecond)
+	observer.updateStatusForResult("proxy-a", &ProbeResult{Alive: true, Delay: 22})
+	time.Sleep(2 * time.Millisecond)
+	observer.ReportOutboundSignal(&extension.OutboundSignal{OutboundTag: "proxy-a", Kind: extension.OutboundSignalDialFailure, Reason: "fail-2"})
+
+	result := observer.snapshotObservationStatusLocked()
+	if len(result) != 1 || !result[0].Alive {
+		t.Fatalf("expected intervening probe to reset failure streak without intermediate read, got %+v", result)
+	}
+}
+
+func TestObserverSameSecondProbeOverridesEarlierBusinessFailure(t *testing.T) {
+	observer := newMonitoredObserver()
+	observer.ReportOutboundSignal(&extension.OutboundSignal{OutboundTag: "proxy-a", Kind: extension.OutboundSignalDialFailure, Reason: "fail"})
+	time.Sleep(2 * time.Millisecond)
+	observer.updateStatusForResult("proxy-a", &ProbeResult{Alive: true, Delay: 25})
+
+	result := observer.snapshotObservationStatusLocked()
+	if len(result) != 1 || !result[0].Alive {
+		t.Fatalf("expected newer nanosecond probe in same wall second to override earlier business failure, got %+v", result)
+	}
+}
+
+func TestObserverRecoveryFromDeadDelayUsesSyntheticDelay(t *testing.T) {
+	observer := newMonitoredObserver()
+	observer.updateStatusForResult("proxy-a", &ProbeResult{Alive: false, LastErrorReason: "timeout"})
+	time.Sleep(2 * time.Millisecond)
+	for i := 0; i < runtimeFeedbackRecoverThreshold; i++ {
+		observer.ReportOutboundSignal(&extension.OutboundSignal{OutboundTag: "proxy-a", Kind: extension.OutboundSignalRelaySuccess})
+	}
+	result := observer.snapshotObservationStatusLocked()
+	if len(result) != 1 || !result[0].Alive {
+		t.Fatalf("expected outbound to recover after relay successes, got %+v", result)
+	}
+	if result[0].Delay != defaultSyntheticAliveDelayMs {
+		t.Fatalf("expected recovered delay=%d, got %d", defaultSyntheticAliveDelayMs, result[0].Delay)
+	}
+}

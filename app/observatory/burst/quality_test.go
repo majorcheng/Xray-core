@@ -2,6 +2,7 @@ package burst
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -43,4 +44,58 @@ func TestQualityBurstRawHealthcheck(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestQualityBurstSkipsRecordProbeOnCanceledContextOrConnectivityLoss(t *testing.T) {
+	oldDialer := tagged.Dialer
+	defer func() { tagged.Dialer = oldDialer }()
+	tagged.Dialer = func(ctx context.Context, _ routing.Dispatcher, _ v2net.Destination, _ string) (v2net.Conn, error) {
+		return nil, errors.New("dial failed")
+	}
+
+	t.Run("canceled context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		h := NewHealthPing(ctx, nil, &HealthPingConfig{
+			Destination:   "http://127.0.0.1:1/generate_204",
+			Interval:      int64(10 * time.Second),
+			SamplingCount: 1,
+			Timeout:       int64(time.Second),
+		})
+		defer h.cancelCtx()
+		h.quality = observatory.NewQualityStore([]string{"proxy-"})
+		h.quality.Enable()
+		defer h.quality.Close()
+
+		_ = h.Check([]string{"proxy-a"})
+		if got := h.quality.Snapshot().Outbounds; len(got) != 0 && got[0].Probe.Samples != 0 {
+			t.Fatalf("expected canceled probe not to record quality sample, got %+v", got)
+		}
+	})
+
+	t.Run("local connectivity down", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		closedAddr := ln.Addr().String()
+		ln.Close()
+
+		h := NewHealthPing(context.Background(), nil, &HealthPingConfig{
+			Destination:   "http://127.0.0.1:1/generate_204",
+			Connectivity:  "http://" + closedAddr + "/check",
+			Interval:      int64(10 * time.Second),
+			SamplingCount: 1,
+			Timeout:       int64(time.Second),
+		})
+		defer h.cancelCtx()
+		h.quality = observatory.NewQualityStore([]string{"proxy-"})
+		h.quality.Enable()
+		defer h.quality.Close()
+
+		_ = h.Check([]string{"proxy-a"})
+		if got := h.quality.Snapshot().Outbounds; len(got) != 0 && got[0].Probe.Samples != 0 {
+			t.Fatalf("expected connectivity outage not to record probe failure, got %+v", got)
+		}
+	})
 }

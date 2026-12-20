@@ -88,3 +88,14 @@ func TestOuterHopFailureIsNotSuppressedByInnerRelay(t *testing.T) {
 		t.Fatalf("unexpected outer failure signal: %+v", obs.signals[1])
 	}
 }
+
+func TestNewOutboundDispatchContextSkipsProbeContext(t *testing.T) {
+	obs := &captureObservatory{}
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Tag: "proxy-a"}})
+	ctx = extension.WithProbeContext(ctx)
+	got := newOutboundDispatchContext(ctx, obs, "proxy-a")
+	session.SubmitOutboundSignalToOriginator(got, &extension.OutboundSignal{Kind: extension.OutboundSignalDialFailure, Reason: "probe"})
+	if len(obs.signals) != 0 {
+		t.Fatalf("expected probe context not to attach business signal tracker, got %+v", obs.signals)
+	}
+}

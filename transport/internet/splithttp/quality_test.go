@@ -3,7 +3,9 @@ package splithttp
 import (
 	"context"
 	gotls "crypto/tls"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"testing"
@@ -15,6 +17,7 @@ import (
 	v2net "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask/noise"
 	"github.com/xtls/xray-core/transport/internet/tls"
@@ -174,4 +177,93 @@ func TestQUICQualityFreshProbeBypassesPool(t *testing.T) {
 	}
 	regular.(*DefaultDialerClient).Close()
 	fresh.(*DefaultDialerClient).Close()
+}
+
+func TestQUICQualityIdleTimeoutDependsOnKeepAlive(t *testing.T) {
+	if quicQualityFailureWithKeepAlive(&quic.IdleTimeoutError{}, false) {
+		t.Fatal("idle timeout without keepalive should not be classified as link failure")
+	}
+	if !quicQualityFailureWithKeepAlive(&quic.IdleTimeoutError{}, true) {
+		t.Fatal("idle timeout with keepalive enabled should be classified as link failure")
+	}
+}
+
+type failingReadConn struct {
+	net.Conn
+	readErr error
+}
+
+func (c *failingReadConn) Read([]byte) (int, error) { return 0, c.readErr }
+
+func TestStreamQualityConnLifecycleAndErrors(t *testing.T) {
+	t.Run("dial failure", func(t *testing.T) {
+		events := make(quicQualityEvents, 8)
+		dialErr := errors.New("connection refused")
+		_, err := dialStreamWithQuality(context.Background(), events, func(context.Context) (net.Conn, error) {
+			return nil, dialErr
+		})
+		if !errors.Is(err, dialErr) {
+			t.Fatalf("unexpected dial error: %v", err)
+		}
+		e1, e2 := <-events, <-events
+		if e1.Kind != extension.TransportQualityStarted || !e1.SkipConnectLatency {
+			t.Fatalf("unexpected start event: %+v", e1)
+		}
+		if e2.Kind != extension.TransportQualityClosed || !e2.Failed {
+			t.Fatalf("unexpected close event: %+v", e2)
+		}
+	})
+
+	t.Run("normal eof close", func(t *testing.T) {
+		events := make(quicQualityEvents, 8)
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+		conn, err := dialStreamWithQuality(context.Background(), events, func(context.Context) (net.Conn, error) {
+			return &failingReadConn{Conn: c1, readErr: io.EOF}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = conn.Read(make([]byte, 8))
+		_ = conn.Close()
+		<-events // started
+		<-events // handshake
+		closed := <-events
+		if closed.Kind != extension.TransportQualityClosed || closed.Failed {
+			t.Fatalf("normal EOF close reported failure: %+v", closed)
+		}
+	})
+
+	t.Run("abnormal read error", func(t *testing.T) {
+		events := make(quicQualityEvents, 8)
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+		conn, err := dialStreamWithQuality(context.Background(), events, func(context.Context) (net.Conn, error) {
+			return &failingReadConn{Conn: c1, readErr: errors.New("reset by peer")}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = conn.Read(make([]byte, 8))
+		_ = conn.Close()
+		<-events // started
+		<-events // handshake
+		closed := <-events
+		if closed.Kind != extension.TransportQualityClosed || !closed.Failed {
+			t.Fatalf("abnormal read error did not report failure: %+v", closed)
+		}
+	})
+}
+
+func TestWaitReadCloserFailPropagatesRealError(t *testing.T) {
+	wrc := &WaitReadCloser{wait: done.New()}
+	sentinel := errors.New("upstream 502")
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		wrc.Fail(sentinel)
+	}()
+	_, err := wrc.Read(make([]byte, 16))
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected real error %v, got %v", sentinel, err)
+	}
 }

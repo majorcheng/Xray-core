@@ -97,7 +97,7 @@ func (r *Router) GetChampionStatus() any {
 		if err != nil {
 			candidates = nil
 		}
-		result[tag] = strategy.championStatus(candidates)
+		result[tag] = strategy.championStatusWithOverride(candidates, balancer.override.Get())
 	}
 	return result
 }
@@ -148,6 +148,11 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 		balancer, err := rule.Build(r.ctx, r.ohm, r.observer)
 		if err != nil {
 			return err
+		}
+		if !shouldAppend {
+			if oldBalancer, ok := oldBalancers[rule.Tag]; ok {
+				balancer.inheritFrom(oldBalancer)
+			}
 		}
 		newBalancers[rule.Tag] = balancer
 	}

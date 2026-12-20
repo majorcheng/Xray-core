@@ -3,7 +3,9 @@ package splithttp
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -14,18 +16,29 @@ import (
 var qualityConnectionSequence atomic.Uint64
 
 type quicQuality struct {
-	reporter extension.OutboundQualityReporter
-	id       uint64
-	started  time.Time
+	reporter  extension.OutboundQualityReporter
+	id        uint64
+	started   time.Time
+	keepAlive bool
 }
 
-func beginQUICQuality(reporter extension.OutboundQualityReporter) *quicQuality {
+func beginQUICQuality(reporter extension.OutboundQualityReporter, keepAlive bool) *quicQuality {
 	if reporter == nil || !reporter.Enabled() {
 		return nil
 	}
-	q := &quicQuality{reporter: reporter, id: qualityConnectionSequence.Add(1), started: time.Now()}
+	q := &quicQuality{reporter: reporter, id: qualityConnectionSequence.Add(1), started: time.Now(), keepAlive: keepAlive}
 	reporter.ReportTransport(extension.TransportQualityEvent{ID: q.id, Kind: extension.TransportQualityStarted})
 	return q
+}
+
+func quicQualityFailureWithKeepAlive(err error, keepAlive bool) bool {
+	if !keepAlive {
+		var idle *quic.IdleTimeoutError
+		if errors.As(err, &idle) {
+			return false
+		}
+	}
+	return quicQualityFailure(err)
 }
 
 func quicQualityFailure(err error) bool {
@@ -55,7 +68,7 @@ func (q *quicQuality) failed(err error) {
 	if q == nil {
 		return
 	}
-	q.reporter.ReportTransport(extension.TransportQualityEvent{ID: q.id, Kind: extension.TransportQualityClosed, Failed: quicQualityFailure(err), Reason: err.Error()})
+	q.reporter.ReportTransport(extension.TransportQualityEvent{ID: q.id, Kind: extension.TransportQualityClosed, Failed: quicQualityFailureWithKeepAlive(err, q.keepAlive), Reason: err.Error()})
 }
 
 func quicQualitySample(conn *quic.Conn) extension.TransportQualitySample {
@@ -98,6 +111,97 @@ func (q *quicQuality) track(conn *quic.Conn) {
 			reason = cause.Error()
 		}
 		sample := quicQualitySample(conn)
-		q.reporter.ReportTransport(extension.TransportQualityEvent{ID: q.id, Kind: extension.TransportQualityClosed, Failed: quicQualityFailure(cause), Reason: reason, Sample: &sample})
+		q.reporter.ReportTransport(extension.TransportQualityEvent{ID: q.id, Kind: extension.TransportQualityClosed, Failed: quicQualityFailureWithKeepAlive(cause, q.keepAlive), Reason: reason, Sample: &sample})
 	}()
+}
+
+// dialStreamWithQuality 为 XHTTP H2/H1.1 物理连接接入建连和异常关闭健康状态，不混入 QUIC 握手时延基线。
+func dialStreamWithQuality(ctx context.Context, reporter extension.OutboundQualityReporter, dial func(context.Context) (net.Conn, error)) (net.Conn, error) {
+	if reporter == nil || !reporter.Enabled() {
+		return dial(ctx)
+	}
+	id := qualityConnectionSequence.Add(1)
+	reporter.ReportTransport(extension.TransportQualityEvent{
+		ID:                 id,
+		Kind:               extension.TransportQualityStarted,
+		SkipConnectLatency: true,
+	})
+	conn, err := dial(ctx)
+	if err != nil {
+		reporter.ReportTransport(extension.TransportQualityEvent{
+			ID:     id,
+			Kind:   extension.TransportQualityClosed,
+			Failed: quicQualityFailure(err),
+			Reason: err.Error(),
+		})
+		return nil, err
+	}
+	reporter.ReportTransport(extension.TransportQualityEvent{
+		ID:   id,
+		Kind: extension.TransportQualityHandshake,
+	})
+	return &streamQualityConn{Conn: conn, reporter: reporter, id: id}, nil
+}
+
+type streamQualityConn struct {
+	net.Conn
+	reporter  extension.OutboundQualityReporter
+	id        uint64
+	closed    atomic.Bool
+	closeOnce sync.Once
+	errMu     sync.Mutex
+	ioErr     error
+}
+
+func isStreamQualityIOFailure(err error) bool {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, io.ErrClosedPipe) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return true
+}
+
+func (c *streamQualityConn) noteIOError(err error) {
+	if c.closed.Load() || !isStreamQualityIOFailure(err) {
+		return
+	}
+	c.errMu.Lock()
+	if c.ioErr == nil {
+		c.ioErr = err
+	}
+	c.errMu.Unlock()
+}
+
+func (c *streamQualityConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	c.noteIOError(err)
+	return n, err
+}
+
+func (c *streamQualityConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	c.noteIOError(err)
+	return n, err
+}
+
+func (c *streamQualityConn) Close() error {
+	c.closed.Store(true)
+	err := c.Conn.Close()
+	c.closeOnce.Do(func() {
+		c.errMu.Lock()
+		ioErr := c.ioErr
+		c.errMu.Unlock()
+		reason := ""
+		if ioErr != nil {
+			reason = ioErr.Error()
+		}
+		c.reporter.ReportTransport(extension.TransportQualityEvent{
+			ID:     c.id,
+			Kind:   extension.TransportQualityClosed,
+			Failed: ioErr != nil,
+			Reason: reason,
+		})
+	})
+	return err
 }

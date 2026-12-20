@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 
 	"github.com/xtls/xray-core/app/observatory/extension"
 )
@@ -74,11 +75,39 @@ func SubmitOutboundSignalToOriginator(ctx context.Context, signal *extension.Out
 	tracker.SubmitOutboundSignal(&copySignal)
 }
 
+type nonLinkFailureError struct {
+	err error
+}
+
+func (e nonLinkFailureError) Error() string { return e.err.Error() }
+
+func (e nonLinkFailureError) Unwrap() error { return e.err }
+
+func (nonLinkFailureError) NonLinkOutboundFailure() bool { return true }
+
+// MarkOutboundTargetOrCapabilityError 标记错误属于目标侧拒绝或出站协议能力不支持，
+// 不计作客户端到代理节点的链路故障。
+func MarkOutboundTargetOrCapabilityError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return nonLinkFailureError{err: err}
+}
+
+// IsNonLinkOutboundFailure 判断错误是否属于不应触发出站下线的目标拒绝或协议不支持。
+func IsNonLinkOutboundFailure(err error) bool {
+	var target interface{ NonLinkOutboundFailure() bool }
+	return errors.As(err, &target) && target.NonLinkOutboundFailure()
+}
+
 func submitOutboundFailureSignal(ctx context.Context, kind extension.OutboundSignalKind, err error) {
 	if err == nil {
 		return
 	}
 	submitOutboundErrorTracker(ctx, err)
+	if IsNonLinkOutboundFailure(err) {
+		return
+	}
 	SubmitOutboundSignalToOriginator(ctx, &extension.OutboundSignal{
 		Kind:   kind,
 		Reason: err.Error(),

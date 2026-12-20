@@ -7,7 +7,11 @@ import (
 	"github.com/xtls/xray-core/app/observatory/extension"
 )
 
-const championQualityCooldown = 30 * time.Second
+const (
+	championQualityCooldown  = 30 * time.Second
+	championColdStartMaxWait = 15 * time.Second
+	championProbeFullSamples = 4
+)
 
 type championQualityState struct {
 	current          string
@@ -66,15 +70,53 @@ func qualityConfidence(m extension.QualityLatency, now time.Time, fullSamples fl
 	return math.Min(1, float64(m.Samples)/fullSamples) * math.Min(1, float64(m.Buckets)/3) * qualityAgeWeight(m.Updated, m.FreshUntil, now)
 }
 
-func qualityFailureCost(m extension.QualityLatency, now time.Time) float64 {
+func qualityFailureCost(m extension.QualityLatency, now time.Time, fullSamples float64) float64 {
 	if m.Samples == 0 {
 		return 0
 	}
-	return 2000 * float64(m.Failures) / float64(m.Samples) * qualityConfidence(m, now, 20)
+	return 2000 * float64(m.Failures) / float64(m.Samples) * qualityConfidence(m, now, fullSamples)
 }
 
 func qualityRecent(updated, now time.Time) bool {
 	return !updated.IsZero() && now.Sub(updated) < 2*extension.QualityInterval
+}
+
+func applyQualityFailureMetrics(c *championQualityCandidate, q extension.OutboundQuality, now time.Time) float64 {
+	var recentFailure float64
+	probeCost := qualityFailureCost(q.Probe, now, championProbeFullSamples)
+	c.failureCost = math.Max(c.failureCost, probeCost)
+	if q.Probe.LastFailed || (q.Probe.RecentFailures > 0 && qualityRecent(q.Probe.Updated, now)) {
+		recentFailure = math.Max(recentFailure, probeCost)
+		if q.Probe.Failures >= 2 && q.Probe.Samples >= 3 && float64(q.Probe.Failures)/float64(q.Probe.Samples) >= .05 {
+			c.rank = 1
+		}
+	}
+	connectCost := qualityFailureCost(q.Connect, now, 20)
+	c.failureCost = math.Max(c.failureCost, connectCost)
+	if q.Connect.RecentFailures > 0 && qualityRecent(q.Connect.Updated, now) {
+		recentFailure = math.Max(recentFailure, connectCost)
+		if q.Connect.Updated.After(c.runtimeEvidence) {
+			c.runtimeEvidence = q.Connect.Updated
+		}
+		if q.Connect.Failures >= 2 && q.Connect.Samples >= 20 && float64(q.Connect.Failures)/float64(q.Connect.Samples) >= .05 {
+			c.rank = 1
+		}
+	}
+	if q.ClosedConnections > 0 {
+		weight := math.Min(1, float64(q.ClosedConnections)/20) * qualityAgeWeight(q.ConnectionFailureUpdated, q.ConnectionFailureUpdated.Add(time.Minute), now)
+		cost := 2000 * float64(q.FailedConnections) / float64(q.ClosedConnections) * weight
+		c.failureCost = math.Max(c.failureCost, cost)
+		if q.FailedConnections > 0 && qualityRecent(q.ConnectionFailureUpdated, now) {
+			recentFailure = math.Max(recentFailure, cost)
+			if q.ConnectionFailureUpdated.After(c.runtimeEvidence) {
+				c.runtimeEvidence = q.ConnectionFailureUpdated
+			}
+			if q.ClosedConnections >= 20 && float64(q.FailedConnections)/float64(q.ClosedConnections) >= .05 {
+				c.rank = 1
+			}
+		}
+	}
+	return recentFailure
 }
 
 func makeChampionQualityCandidate(q extension.OutboundQuality, now time.Time, settings ChampionSettings) championQualityCandidate {
@@ -93,7 +135,7 @@ func makeChampionQualityCandidate(q extension.OutboundQuality, now time.Time, se
 	if q.Probe.RecentMean <= 0 {
 		c.recentProbeCost = c.probeCost
 	}
-	var recentRuntime, recentFailure, recentLoss float64
+	var recentRuntime, recentLoss float64
 	for i, m := range []extension.QualityLatency{q.Connect, q.RTT} {
 		if !qualityLatencyKnown(m, now) || m.Baseline <= 0 {
 			continue
@@ -111,33 +153,7 @@ func makeChampionQualityCandidate(q extension.OutboundQuality, now time.Time, se
 			c.runtimeEvidence = m.Updated
 		}
 	}
-	for _, m := range []extension.QualityLatency{q.Probe, q.Connect} {
-		cost := qualityFailureCost(m, now)
-		c.failureCost = math.Max(c.failureCost, cost)
-		if m.RecentFailures > 0 && qualityRecent(m.Updated, now) {
-			recentFailure = math.Max(recentFailure, cost)
-			if m.Updated.After(c.runtimeEvidence) {
-				c.runtimeEvidence = m.Updated
-			}
-			if m.Failures >= 2 && m.Samples >= 20 && float64(m.Failures)/float64(m.Samples) >= .05 {
-				c.rank = 1
-			}
-		}
-	}
-	if q.ClosedConnections > 0 {
-		weight := math.Min(1, float64(q.ClosedConnections)/20) * qualityAgeWeight(q.ConnectionFailureUpdated, q.ConnectionFailureUpdated.Add(time.Minute), now)
-		cost := 2000 * float64(q.FailedConnections) / float64(q.ClosedConnections) * weight
-		c.failureCost = math.Max(c.failureCost, cost)
-		if q.FailedConnections > 0 && qualityRecent(q.ConnectionFailureUpdated, now) {
-			recentFailure = math.Max(recentFailure, cost)
-			if q.ConnectionFailureUpdated.After(c.runtimeEvidence) {
-				c.runtimeEvidence = q.ConnectionFailureUpdated
-			}
-			if q.ClosedConnections >= 20 && float64(q.FailedConnections)/float64(q.ClosedConnections) >= .05 {
-				c.rank = 1
-			}
-		}
-	}
+	recentFailure := applyQualityFailureMetrics(&c, q, now)
 	if q.Loss.Sent >= 50 && q.Loss.Buckets >= 3 {
 		weight := math.Min(1, float64(q.Loss.Sent)/500) * qualityAgeWeight(q.Loss.Updated, q.Loss.Updated.Add(time.Minute), now)
 		if q.Loss.Corrected {
@@ -170,7 +186,7 @@ func qualityOrdinaryPromotion(current, candidate championQualityCandidate) bool 
 		return false
 	}
 	if candidate.rank < current.rank {
-		return !current.runtimeEvidence.IsZero()
+		return true
 	}
 	if candidate.rank > current.rank {
 		return false
@@ -179,23 +195,22 @@ func qualityOrdinaryPromotion(current, candidate championQualityCandidate) bool 
 		current.recentScore-candidate.recentScore >= qualityImprovementThreshold(current.recentScore)
 }
 
-// qualityLatestLeads 用现任最新一次探测代替探测分量 P 后，判断挑战者是否仍领先晋级门槛。
-// 探测间隔较长时窗口只有 2–3 个样本，单个慢样本会让 P 在整个有效期内偏高；最新样本恢复后不再计探测票。
-// 最新一次探测失败或挑战者可靠性等级更好时直接支持挑战者。
+// qualityLatestLeads 用现任最新一次探测判断劣化是否仍在持续。
+// 最新探测高于或等于窗口均值说明劣化/抖动未回落，允许计探测票；回落到均值以下时按单次延迟重新检验门槛。
 func qualityLatestLeads(current, candidate championQualityCandidate) bool {
 	probe := current.quality.Probe
-	if probe.LastFailed || candidate.rank < current.rank {
+	if probe.LastFailed || candidate.rank < current.rank || (probe.Mean > 0 && probe.Latest >= probe.Mean) {
 		return true
 	}
 	latest := current.score - current.probeCost + qualityMilliseconds(probe.Latest)
 	return latest-candidate.score >= qualityImprovementThreshold(latest)
 }
 
-// qualityRuntimeLed 判断运行时分量 D+max(F,L) 的差距本身（滚动分与最近分）是否达到晋级门槛，或挑战者可靠性等级更好。
-// 现任实际 RTT 只略高于基线时，运行时证据与本次劣势无关，不能按 5s 评估周期计票。
+// qualityRuntimeLed 判断运行时分量 D+max(F,L) 的差距本身（滚动分与最近分）是否达到晋级门槛，
+// 或现任因运行时证据落入更低可靠性等级。纯探测失败引起的等级差只能计探测票。
 func qualityRuntimeLed(current, candidate championQualityCandidate) bool {
 	if candidate.rank < current.rank {
-		return true
+		return !current.runtimeEvidence.IsZero()
 	}
 	gap := current.score - current.probeCost - (candidate.score - candidate.probeCost)
 	recentGap := current.recentScore - current.recentProbeCost - (candidate.recentScore - candidate.recentProbeCost)
@@ -322,8 +337,7 @@ func qualityChallenger(candidates map[string]championQualityCandidate, best, pre
 }
 
 // qualityCandidates 为全部候选计算质量评分，并按可靠性等级与分数选出最佳候选，分数相同时保留现任。
-// pending 表示首选已在观测范围内、未确认故障，但还没有可用的探测结果：从未探测与首次探测失败同样属于这种情况，
-// 一次偶发失败不足以让其他候选决定首次选择。
+// pending 表示首选已在观测范围内、未确认故障且尚未产生任何探测样本；首次探测明确失败后不再阻塞已有健康候选。
 func qualityCandidates(tags []string, outbounds []extension.OutboundQuality, oldTag, preferred string, now time.Time, settings ChampionSettings) (map[string]championQualityCandidate, string, bool) {
 	observed := make(map[string]extension.OutboundQuality, len(outbounds))
 	for _, q := range outbounds {
@@ -345,7 +359,15 @@ func qualityCandidates(tags []string, outbounds []extension.OutboundQuality, old
 		}
 	}
 	p, ok := observed[preferred]
-	return candidates, best, ok && !qualityLatencyKnown(p.Probe, now) && p.State != extension.QualityUnavailable && p.State != extension.QualityRecovering
+	return candidates, best, ok && p.Probe.Samples == 0 && p.State != extension.QualityUnavailable && p.State != extension.QualityRecovering
+}
+
+func qualityEvaluationIdleLimit(current championQualityCandidate) time.Duration {
+	limit := time.Minute
+	if span := current.quality.Probe.FreshUntil.Sub(current.quality.Probe.Updated); span > limit {
+		limit = span
+	}
+	return limit
 }
 
 // qualityPreferred 返回本轮参与比较的首选，以及它是否由配置显式指定。
@@ -389,6 +411,9 @@ func (s *ChampionStrategy) pickQuality(tags []string, snapshot extension.Outboun
 	// 稳态请求只读当前资格；同周期不重新分配评分表。故障与代次变化仍即时处理。
 	if state.initialized && snapshot.Epoch == state.lastEpoch && exists && !unavailable && !generationChanged && (!state.tentative || snapshot.Version == state.lastVersion) {
 		state.lastVersion = max(state.lastVersion, snapshot.Version)
+		if now.After(state.lastEvaluation) {
+			state.lastEvaluation = now
+		}
 		s.mu.Unlock()
 		return oldTag
 	}
@@ -396,7 +421,7 @@ func (s *ChampionStrategy) pickQuality(tags []string, snapshot extension.Outboun
 	preferred, explicitPreferred := qualityPreferred(tags, settings)
 	candidates, best, preferredPending := qualityCandidates(tags, snapshot.Outbounds, oldTag, preferred, now, settings)
 	current := candidates[oldTag]
-	if !state.lastEvaluation.IsZero() && now.Sub(state.lastEvaluation) > 2*extension.QualityInterval {
+	if !state.lastEvaluation.IsZero() && now.Sub(state.lastEvaluation) > qualityEvaluationIdleLimit(current) {
 		state.resetDuel()
 	}
 	state.lastEpoch, state.lastVersion, state.lastEvaluation, state.initialized = snapshot.Epoch, snapshot.Version, now, true
@@ -406,8 +431,9 @@ func (s *ChampionStrategy) pickQuality(tags []string, snapshot extension.Outboun
 	// 冷启动指还没有经过验证的擂主：首次选择，或现任仍是未验证状态。故障切换、候选消失与代次变化都不算。
 	coldStart := explicitPreferred && !failover && !generationChanged && (oldTag == "" || state.tentative)
 	if oldTag == "" || !exists || unavailable || state.tentative || generationChanged {
-		// 首选还没有可用结果时先按未验证使用首选；故障切换与代次变化不等待。
-		reason = state.reselect(tags, candidates, best, preferred, oldTag, failover, coldStart, preferredPending && !failover && !generationChanged, now)
+		// 首选尚无探测样本且等待未超时时先按未验证使用首选；首个探测失败、等待超时、故障切换与代次变化不再等待。
+		wait := preferredPending && !failover && !generationChanged && (state.lastSwitch.IsZero() || now.Sub(state.lastSwitch) < championColdStartMaxWait)
+		reason = state.reselect(tags, candidates, best, preferred, oldTag, failover, coldStart, wait, now)
 	} else if !current.known || best == "" {
 		state.resetDuel()
 		reason = "quality_evidence_missing"

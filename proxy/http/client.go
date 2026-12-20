@@ -91,7 +91,7 @@ func (c *Client) Process(ctx context.Context, link *buf.Link) error {
 	targetAddr := target.NetAddr()
 
 	if target.Network == net.Network_UDP {
-		return errors.New("UDP is not supported by HTTP outbound")
+		return session.MarkOutboundTargetOrCapabilityError(errors.New("UDP is not supported by HTTP outbound"))
 	}
 
 	server := c.server
@@ -249,7 +249,7 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 
 		if resp.StatusCode != http.StatusOK {
 			rawConn.Close()
-			return nil, errors.New("Proxy responded with non 200 code: " + resp.Status)
+			return nil, httpConnectStatusError(resp)
 		}
 		// Tunneled bytes (e.g. a server-first greeting) may arrive in the same read as the 200 response.
 		if n := reader.Buffered(); n > 0 {
@@ -287,7 +287,7 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 
 		if resp.StatusCode != http.StatusOK {
 			rawConn.Close()
-			return nil, errors.New("Proxy responded with non 200 code: " + resp.Status)
+			return nil, httpConnectStatusError(resp)
 		}
 		return newHTTP2Conn(rawConn, pw, resp.Body), nil
 	}
@@ -364,6 +364,31 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 	default:
 		return nil, errors.New("negotiated unsupported application layer protocol: " + nextProto)
 	}
+}
+
+func isHTTPConnectTargetRejection(statusCode int) bool {
+	switch statusCode {
+	case http.StatusBadRequest,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusMethodNotAllowed,
+		http.StatusConflict,
+		http.StatusGone,
+		http.StatusUnavailableForLegalReasons,
+		http.StatusBadGateway,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func httpConnectStatusError(resp *http.Response) error {
+	err := errors.New("Proxy responded with non 200 code: " + resp.Status)
+	if isHTTPConnectTargetRejection(resp.StatusCode) {
+		return session.MarkOutboundTargetOrCapabilityError(err)
+	}
+	return err
 }
 
 func newHTTP2Conn(c net.Conn, pipedReqBody *io.PipeWriter, respBody io.ReadCloser) net.Conn {

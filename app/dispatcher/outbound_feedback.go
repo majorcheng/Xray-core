@@ -24,9 +24,10 @@ type outboundDispatchTracker struct {
 }
 
 // newOutboundDispatchContext 为普通业务请求挂接 outbound 运行时事件 tracker。
+// 主动健康检查本身由 observatory 维护结果，不挂载业务反馈 tracker。
 func newOutboundDispatchContext(ctx context.Context, observatory observatory.Observatory, outboundTag string) context.Context {
 	reporter, ok := observatory.(outboundSignalReporter)
-	if !ok || outboundTag == "" {
+	if !ok || outboundTag == "" || extension.IsProbeContext(ctx) {
 		return ctx
 	}
 	tracker := &outboundDispatchTracker{

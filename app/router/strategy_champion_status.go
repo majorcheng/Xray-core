@@ -13,6 +13,8 @@ import (
 type ChampionStatus struct {
 	Mode                   string                         `json:"mode"`
 	Current                string                         `json:"current"`
+	Override               string                         `json:"override,omitempty"`
+	StrategyCurrent        string                         `json:"strategy_current,omitempty"`
 	QualityCurrent         string                         `json:"quality_current,omitempty"`
 	Preferred              string                         `json:"preferred,omitempty"`
 	State                  extension.OutboundQualityState `json:"state,omitempty"`
@@ -125,6 +127,10 @@ func championCandidateStatus(c championQualityCandidate, legacy *observatory.Out
 }
 
 func (s *ChampionStrategy) championStatus(tags []string) ChampionStatus {
+	return s.championStatusWithOverride(tags, "")
+}
+
+func (s *ChampionStrategy) championStatusWithOverride(tags []string, overrideTarget string) ChampionStatus {
 	settings := s.Settings.normalized()
 	status := ChampionStatus{
 		Mode: settings.QualityMode, Preferred: settings.PreferredTag,
@@ -141,7 +147,13 @@ func (s *ChampionStrategy) championStatus(tags []string) ChampionStatus {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	status.Current = actualCurrent
+	effectiveCurrent := actualCurrent
+	if overrideTarget != "" {
+		status.Override = overrideTarget
+		status.StrategyCurrent = actualCurrent
+		effectiveCurrent = overrideTarget
+	}
+	status.Current = effectiveCurrent
 	status.QualityCurrent = qualityState.current
 	status.Reason = qualityState.reason
 	status.Challenger = qualityState.challenger
@@ -209,7 +221,7 @@ func (s *ChampionStrategy) championStatus(tags []string) ChampionStatus {
 			candidate.quality.State = extension.QualityUnknown
 		}
 		status.Candidates = append(status.Candidates, championCandidateStatus(candidate, legacy[tag], now))
-		if tag == actualCurrent {
+		if tag == effectiveCurrent {
 			status.State = candidate.quality.State
 		}
 	}

@@ -18,10 +18,11 @@ type BalancingPrincipleTarget interface {
 }
 
 type RoundRobinStrategy struct {
-	ctx         context.Context
-	observatory observatory.Observatory
-	mu          sync.Mutex
-	index       int
+	ctx             context.Context
+	observatory     observatory.Observatory
+	keepAllWhenDead bool
+	mu              sync.Mutex
+	index           int
 }
 
 func (s *RoundRobinStrategy) GetPrincipleTarget(strings []string) []string {
@@ -49,7 +50,9 @@ func (s *RoundRobinStrategy) PickOutbound(tags []string) string {
 						aliveTags = append(aliveTags, candidate)
 					}
 				}
-				tags = aliveTags
+				if len(aliveTags) > 0 || !s.keepAllWhenDead {
+					tags = aliveTags
+				}
 			}
 		}
 	}
@@ -74,6 +77,21 @@ type Balancer struct {
 	fallbackTag string
 
 	override override
+}
+
+// inheritFrom 在路由热重载替换同名均衡组时保留人工覆盖与 champion 运行态。
+func (b *Balancer) inheritFrom(old *Balancer) {
+	if old == nil {
+		return
+	}
+	if target := old.override.Get(); target != "" && (b.ohm == nil || b.ohm.GetHandler(target) != nil) {
+		b.override.Put(target)
+	}
+	newChampion, okNew := b.strategy.(*ChampionStrategy)
+	oldChampion, okOld := old.strategy.(*ChampionStrategy)
+	if okNew && okOld {
+		newChampion.inheritFrom(oldChampion, b.ohm, b.selectors)
+	}
 }
 
 // PickOutbound picks the tag of a outbound

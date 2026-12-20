@@ -2,13 +2,16 @@ package router
 
 import (
 	"context"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/app/observatory/extension"
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/common/errors"
 )
 
@@ -85,8 +88,125 @@ func (s *ChampionStrategy) attachObservatory(obs observatory.Observatory) {
 	quality.EnableOutboundQuality()
 }
 
-func (s *ChampionStrategy) GetPrincipleTarget(strings []string) []string {
-	return strings
+func cloneChampionDuel(src championDuel) championDuel {
+	cloned := src
+	if src.votes != nil {
+		cloned.votes = maps.Clone(src.votes)
+	}
+	return cloned
+}
+
+func cloneQualityState(src championQualityState) championQualityState {
+	cloned := src
+	if src.votes != nil {
+		cloned.votes = maps.Clone(src.votes)
+	}
+	return cloned
+}
+
+// inheritFrom 在路由热重载保留同名 champion 均衡组时迁移仍在候选集中的运行态。
+func (s *ChampionStrategy) inheritFrom(old *ChampionStrategy, ohm outbound.Manager, selectors []string) {
+	old.mu.Lock()
+	oldLastTag := old.lastTag
+	oldIndex := old.index
+	oldAnchor := old.duelAnchor
+	oldChallenge := cloneChampionDuel(old.challenge)
+	oldReclaim := cloneChampionDuel(old.reclaim)
+	oldQuality := cloneQualityState(old.qualityState)
+	old.mu.Unlock()
+
+	if oldLastTag == "" && !oldQuality.initialized {
+		return
+	}
+	var candidates []string
+	if ohm != nil {
+		candidates = ohm.Select(selectors)
+	}
+	inCandidates := func(tag string) bool {
+		return tag != "" && (len(candidates) == 0 || hasCurrentCandidate(candidates, tag))
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if inCandidates(oldLastTag) {
+		s.lastTag = oldLastTag
+		s.index = oldIndex
+		s.duelAnchor = oldAnchor
+		s.challenge = oldChallenge
+		s.reclaim = oldReclaim
+	}
+	mode := s.Settings.normalized().QualityMode
+	if mode == ChampionQualityShadow || mode == ChampionQualitySelect {
+		if oldQuality.initialized && inCandidates(oldQuality.current) {
+			s.qualityState = oldQuality
+		} else if !oldQuality.initialized && inCandidates(oldLastTag) {
+			s.qualityState.current = oldLastTag
+			s.qualityState.tentative = true
+		}
+	}
+}
+
+// GetPrincipleTarget 只读返回当前生效的擂主；尚未触发过选路时做只读预览，不推进计票也不写日志。
+func (s *ChampionStrategy) GetPrincipleTarget(tags []string) []string {
+	if len(tags) == 0 {
+		return nil
+	}
+	settings := s.Settings.normalized()
+	s.mu.Lock()
+	current := s.lastTag
+	if settings.QualityMode == ChampionQualitySelect {
+		current = s.qualityState.current
+	}
+	stateCopy := cloneQualityState(s.qualityState)
+	quality := s.quality
+	obsFeature := s.observatory
+	ctx := s.ctx
+	s.mu.Unlock()
+	if hasCurrentCandidate(tags, current) {
+		return []string{current}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if settings.QualityMode == ChampionQualitySelect && quality != nil {
+		tag := previewQualityTarget(tags, quality.GetOutboundQuality(), stateCopy, settings)
+		if tag == "" {
+			return nil
+		}
+		return []string{tag}
+	}
+	if obsFeature != nil {
+		if report, err := obsFeature.GetObservation(ctx); err == nil {
+			if result, ok := report.(*observatory.ObservationResult); ok {
+				obs := newChampionObservation(tags, result, settings)
+				bestTag, bestScore := obs.best()
+				if bestScore == championInfiniteDelay {
+					return nil
+				}
+				anchorTag, anchorScore := obs.anchor("")
+				if anchorScore == championInfiniteDelay {
+					return []string{bestTag}
+				}
+				return []string{anchorTag}
+			}
+		}
+	}
+	if preferredTag, _, ok := s.preferredRoundRobinStart(tags); ok {
+		return []string{preferredTag}
+	}
+	return []string{tags[0]}
+}
+
+func previewQualityTarget(tags []string, snapshot extension.OutboundQualitySnapshot, state championQualityState, settings ChampionSettings) string {
+	now := snapshot.Time
+	if now.IsZero() {
+		now = time.Now()
+	}
+	preferred, explicitPreferred := qualityPreferred(tags, settings)
+	candidates, best, preferredPending := qualityCandidates(tags, snapshot.Outbounds, "", preferred, now, settings)
+	wait := preferredPending && (state.lastSwitch.IsZero() || now.Sub(state.lastSwitch) < championColdStartMaxWait)
+	state.reselect(tags, candidates, best, preferred, "", false, explicitPreferred, wait, now)
+	return state.current
 }
 
 func (s *ChampionStrategy) logChampionSwitch(event championSwitchEvent) {
@@ -230,12 +350,12 @@ func (s *ChampionStrategy) challengeLocked(obs *championObservation, anchorTag s
 		return championDecision{}, false
 	}
 	// preferred 与 best 足够接近时，本轮票投给 preferred，避免先换到 best、随后又被 preferred 回收。
-	// 只有本轮目标可以晋级，且它自己要有足够票数；只在最后一轮出现的候选不会被直接选中。
-	target, reason := bestTag, "challenger_promoted"
+	// 只有本轮目标可以晋级，且它自己要有足够票数；去重键绑定本轮目标自身分数，避免借其他候选波动凑票。
+	target, targetScore, reason := bestTag, bestScore, "challenger_promoted"
 	if anchorTag != preferredTag && (bestTag == preferredTag || obs.preferredCanReclaim(preferredTag, preferredScore, bestTag, bestScore)) {
-		target, reason = preferredTag, "preferred_reclaimed"
+		target, targetScore, reason = preferredTag, preferredScore, "preferred_reclaimed"
 	}
-	key := championDuelKey{anchorScore: anchorScore, challengerTag: bestTag, challengerScore: bestScore}
+	key := championDuelKey{anchorScore: anchorScore, challengerTag: target, challengerScore: targetScore}
 	if !s.challenge.observe(key, target, settings.CandidateObservationCount) {
 		return championDecision{}, false
 	}

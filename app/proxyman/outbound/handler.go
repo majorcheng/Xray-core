@@ -292,6 +292,9 @@ func (h *Handler) closeQuality() {
 // Close implements common.Closable.
 func (h *Handler) Close() error {
 	h.closeQuality()
+	if h.closeOnce == nil {
+		return nil
+	}
 	return h.closeOnce()
 }
 

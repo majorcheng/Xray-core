@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/observatory/extension"
 	"github.com/xtls/xray-core/app/policy"
 	proxymanConfig "github.com/xtls/xray-core/app/proxyman"
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
@@ -185,10 +186,10 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.
 
 	if !native && ob.Target.Network == net.Network_UDP && ob.Target.Port == 443 && account.Flow == vless.XRV {
 		proxy.DropUDP(ctx, link.Reader)
-		return nil, nil, errors.New("XTLS rejected UDP/443 traffic")
+		return nil, nil, session.MarkOutboundTargetOrCapabilityError(errors.New("XTLS rejected UDP/443 traffic"))
 	}
 
-	if h.testpre > 0 {
+	if h.testpre > 0 && !extension.IsFreshQualityProbe(ctx) {
 		h.initpre.Do(func() {
 			h.preConns = make(chan *ConnExpire)
 			for range h.testpre { // TODO: randomize

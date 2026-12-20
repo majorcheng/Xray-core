@@ -38,12 +38,16 @@ func (o *Observer) ReportOutboundSignal(signal *extension.OutboundSignal) {
 		return
 	}
 	o.statusLock.Lock()
-	defer o.statusLock.Unlock()
 	if !o.monitoredTagLocked(signal.OutboundTag) {
+		o.statusLock.Unlock()
 		return
 	}
 	base, baseTimestamp := o.baseStatusSnapshotForTagLocked(signal.OutboundTag)
 	o.overlay.ApplyWithStatusAt(signal, base, baseTimestamp)
+	o.statusLock.Unlock()
+	if o.quality != nil {
+		o.quality.RecordSignal(signal)
+	}
 }
 
 func (o *Observer) Check(tag []string) {

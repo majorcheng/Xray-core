@@ -8,9 +8,13 @@ import (
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 	"github.com/xtls/xray-core/app/observatory/extension"
+	"google.golang.org/protobuf/proto"
 )
 
-const deadDelayMs int64 = 99999999
+const (
+	deadDelayMs                  int64 = 99999999
+	defaultSyntheticAliveDelayMs int64 = 500
+)
 
 const (
 	runtimeFeedbackDownThreshold    = 2
@@ -132,6 +136,21 @@ func (o *runtimeFeedbackOverlay) applyWithStatus(signal *extension.OutboundSigna
 		return
 	}
 	state, found := o.statusByTag[signal.OutboundTag]
+	if signal.Kind == extension.OutboundSignalDialSuccess {
+		// 底层 TCP 建连成功不代表代理握手或业务回包成功，不能清零失败 streak 或拉活死节点。
+		if !found && base == nil {
+			return
+		}
+		if found {
+			state.refreshFromBase(base, baseTimestamp)
+			if state.Alive {
+				now := time.Now()
+				state.LastTryTime = now.Unix()
+				state.lastTryUnixNs = now.UnixNano()
+			}
+		}
+		return
+	}
 	if !found {
 		state = &runtimeFeedbackState{}
 		o.statusByTag[signal.OutboundTag] = state
@@ -151,7 +170,7 @@ func (o *runtimeFeedbackOverlay) applyWithStatus(signal *extension.OutboundSigna
 			state.Delay = deadDelayMs
 			state.Reason = signal.Reason
 		}
-	case extension.OutboundSignalDialSuccess, extension.OutboundSignalRelaySuccess:
+	case extension.OutboundSignalRelaySuccess:
 		state.SuccessStreak++
 		state.FailureStreak = 0
 		if !state.EverAlive || state.Alive || state.SuccessStreak >= runtimeFeedbackRecoverThreshold {
@@ -215,7 +234,7 @@ func (s *runtimeFeedbackState) resetFromBase(base *OutboundStatus, baseTimestamp
 	}
 	s.SuccessStreak = 0
 	s.FailureStreak = 0
-	if base.Alive || base.LastSeenTime > 0 || base.HealthPing != nil {
+	if base.Alive || base.LastSeenTime > 0 || (base.HealthPing != nil && base.HealthPing.All > base.HealthPing.Fail) {
 		s.EverAlive = true
 	}
 }
@@ -266,12 +285,16 @@ func (o *runtimeFeedbackOverlay) applyToStatus(base *OutboundStatus, timestamps 
 		cloned.LastSeenTime = maxInt64(cloned.LastSeenTime, state.LastSeenTime)
 	}
 	cloned.Alive = state.Alive
-	if state.Delay > 0 {
-		cloned.Delay = state.Delay
-	} else if state.Alive && cloned.Delay <= 0 {
-		cloned.Delay = 1
-	}
-	if !state.Alive && cloned.Delay <= 0 {
+	if state.Alive {
+		if state.Delay > 0 && state.Delay < deadDelayMs {
+			cloned.Delay = state.Delay
+		} else if !base.Alive || cloned.Delay <= 0 || cloned.Delay >= deadDelayMs {
+			cloned.Delay = defaultSyntheticAliveDelayMs
+			if cloned.HealthPing != nil && (cloned.HealthPing.Average <= 0 || cloned.HealthPing.All <= cloned.HealthPing.Fail) {
+				cloned.HealthPing = nil
+			}
+		}
+	} else if cloned.Delay <= 0 || cloned.Delay < deadDelayMs {
 		cloned.Delay = deadDelayMs
 	}
 	cloned.LastErrorReason = state.Reason
@@ -294,8 +317,8 @@ func (o *runtimeFeedbackOverlay) synthesize(tag string) *OutboundStatus {
 		LastSeenTime:    state.LastSeenTime,
 		LastErrorReason: state.Reason,
 	}
-	if status.Alive && status.Delay <= 0 {
-		status.Delay = 1
+	if status.Alive && (status.Delay <= 0 || status.Delay >= deadDelayMs) {
+		status.Delay = defaultSyntheticAliveDelayMs
 	}
 	if !status.Alive && status.Delay <= 0 {
 		status.Delay = deadDelayMs
@@ -308,24 +331,23 @@ func runtimeFeedbackTimestamp(state *runtimeFeedbackState) int64 {
 }
 
 func outboundStatusTimestamp(status *OutboundStatus, timestamps map[string]int64) int64 {
+	if status == nil {
+		return 0
+	}
+	secTs := maxInt64(status.LastTryTime, status.LastSeenTime) * int64(time.Second)
 	if timestamps != nil {
 		if ts, found := timestamps[status.OutboundTag]; found {
-			return ts
+			return maxInt64(ts, secTs)
 		}
 	}
-	return maxInt64(status.LastTryTime, status.LastSeenTime) * int64(time.Second)
+	return secTs
 }
 
 func cloneOutboundStatus(status *OutboundStatus) *OutboundStatus {
 	if status == nil {
 		return nil
 	}
-	cloned := *status
-	if status.HealthPing != nil {
-		h := *status.HealthPing
-		cloned.HealthPing = &h
-	}
-	return &cloned
+	return proto.Clone(status).(*OutboundStatus)
 }
 
 func maxInt64(a, b int64) int64 {

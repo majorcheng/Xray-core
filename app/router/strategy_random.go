@@ -9,8 +9,9 @@ import (
 
 // RandomStrategy represents a random balancing strategy
 type RandomStrategy struct {
-	ctx         context.Context
-	observatory observatory.Observatory
+	ctx             context.Context
+	observatory     observatory.Observatory
+	keepAllWhenDead bool
 }
 
 func (s *RandomStrategy) GetPrincipleTarget(strings []string) []string {
@@ -38,7 +39,9 @@ func (s *RandomStrategy) PickOutbound(candidates []string) string {
 						aliveTags = append(aliveTags, candidate)
 					}
 				}
-				candidates = aliveTags
+				if len(aliveTags) > 0 || !s.keepAllWhenDead {
+					candidates = aliveTags
+				}
 			}
 		}
 	}

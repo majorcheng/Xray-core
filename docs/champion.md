@@ -2,7 +2,9 @@
 
 ## 综合质量模式：client/server 链路
 
-`strategy.settings.qualityMode` 控制本地 healthcheck 与客户端 QUIC 统计的综合选路。默认 `off`；本文后续第 1–15 节描述保留的旧模式。新模式的实现入口为 `app/router/strategy_champion_quality.go`，数据来源为 `app/observatory/quality.go` 和 `transport/internet/splithttp/quality.go`。
+`strategy.settings.qualityMode` 控制本地 healthcheck 与客户端传输统计的综合选路。默认 `off`；本文后续第 1–15 节描述保留的旧模式。新模式的实现入口为 `app/router/strategy_champion_quality.go`，数据来源为 `app/observatory/quality.go`、`app/observatory/quality_snapshot.go` 和 `transport/internet/splithttp/quality.go`。
+
+路由热重载（`ReloadRules(..., false)`）替换同名均衡组时，会保留匹配出站的人工 `override` 以及 Champion 的现任擂主、冷却和运行状态。`GetPrincipleTarget` 返回当前生效的擂主；尚未完成首次选择时执行只读预览，不改写策略状态。
 
 | 模式 | 实际选择 | 质量采集 |
 | --- | --- | --- |
@@ -30,7 +32,7 @@ curl -s http://127.0.0.1:11/debug/vars | jq '.champion.out_us'
 
 `.champion` 是按 balancer tag 索引的只读快照。`.observatory` 仍是旧的 healthcheck 状态；`.champion` 额外包含：
 
-- `current`：实际接收新流的当前擂主；`quality_current`：综合质量模型记录的擂主。`shadow` 模式下两者可能不同。
+- `current`：实际接收新流的当前出站（存在人工覆盖时等于 `override`）；`override`：当前生效的人工覆盖目标；`strategy_current`：存在人工覆盖时策略内部记录的实际擂主；`quality_current`：综合质量模型记录的擂主。`shadow` 模式下 `current` 与 `quality_current` 可能不同。
 - `preferred`、`mode`、`state`、`reason`：首选线路、模式、当前可靠性状态和最近一次决策理由。
 - `challenger`、`challenge_kind`、`wins`、`required_wins`、`challenger_wins`、`challenger_required_wins`：正在挑战的线路、普通晋级或 preferred 接近回切、同类挑战的总票数和门槛、当前挑战者自己的票数和门槛（总门槛的一半，向上取整）。
 - `last_evaluation_at`、`last_switch_at`、`challenge_started_at`、`cooldown_remaining_ms`：评估、切换、计票开始时间和剩余冷却；`last_switch_at` 只在擂主、代次或验证状态变化时更新，冷启动等待首选可用结果期间重复选择同一未验证线路时不刷新它，也不重置冷却；`snapshot_epoch/version` 是已用于决策的版本，`quality_snapshot_epoch/version` 是当前底层质量快照版本。
@@ -41,14 +43,14 @@ curl -s http://127.0.0.1:11/debug/vars | jq '.champion.out_us'
 
 ### 数据口径
 
-- standard 与 burst 均独立记录原始 healthcheck 结果，**新质量记录以请求无错误且 HTTP 2xx 为成功**，包括 server 的 204。非 2xx 是健康检查失败，不称为丢包。旧 observatory/overlay 的成功契约保留，旧 access log 的 `delay` 也保留原含义。
-- 首版采集 XHTTP + H3 实际物理 QUIC 连接的握手耗时、平滑 RTT、波动、累计发送与判失变化、异常关闭。握手完成信号才算建连成功；复用子流不会重新计一次握手或复制包数。
+- standard 与 burst 均独立记录原始 healthcheck 结果，**新质量记录以请求无错误且 HTTP 2xx 为成功**，包括 server 的 204。非 2xx 是健康检查失败，不称为丢包。主动探测上下文带有 `WithProbeContext` 标记，不会向业务 runtime feedback overlay 回写信号；burst 探测遇到上下文取消或本机连通性检查失败时，不向质量存储写入失败样本。旧 observatory/overlay 的成功契约保留，旧 access log 的 `delay` 也保留原含义。
+- XHTTP + H3 采集实际物理 QUIC 连接的握手耗时、平滑 RTT、波动、累计发送与判失变化、异常关闭（未开启 `KeepAlivePeriod` 时忽略 `quic.IdleTimeoutError`）；XHTTP H2/H1.1 经 `dialStreamWithQuality` 采集物理 TCP/TLS 连接的建连与异常关闭健康状态（设置 `SkipConnectLatency: true`，不混入 QUIC 握手时延基线）；非 `splithttp` 出站由 `QualityStore.RecordSignal` 按 5s 周期去重采集真实业务拨号/转发前失败。握手完成信号才算建连成功；复用子流不会重新计一次握手或复制包数。
 - 普通目标网站的首响应、下载耗时及 server→目标的错误不作为新模型输入。上传/下载分离的 H3 连接分别采样，归入其 outbound；链式代理统计只归属实际传输 hop。
 - keepalive 保活及已有 healthcheck 按时间运行，不分配业务试用配额，也不新增 server 协议。
 
 ### 排名与切换
 
-先排除 `unavailable` / `recovering`，再比较可靠性等级，同级比较分数。所有候选都可挑战当前擂主。无有效 healthcheck 的指标为 `unknown`，不填入 500ms、1ms 或零丢包。冷启动可临时选择未验证线路；首选已在观测范围内、未确认故障，但还没有可用探测结果时，先按未验证（`quality_unverified`）使用首选，等首选出现可用结果再做首次选择（首个探测失败不算结果，确认故障才放弃），避免先完成探测的其他候选抢先成为擂主；故障切换和代次变化不等待。显式首选已有可用结果、可靠性同级时，首次选择直接驻留首选（`quality_initial_preferred`），其他候选仍要按普通晋级门槛、票数和冷却才替换它；首选不在观测范围、已确认故障或可靠性更差时按综合分选最佳候选（`quality_initial_best`）。现任只是缺少新观测时保留选择并暂停晋级；全不可用时返回空 tag 交给 fallback。
+先排除 `unavailable` / `recovering`，再比较可靠性等级，同级比较分数。所有候选都可挑战当前擂主。无有效 healthcheck 的指标为 `unknown`，不填入 500ms、1ms 或零丢包。冷启动可临时选择未验证线路；首选已在观测范围内、未确认故障且尚无任何探测样本（`Probe.Samples == 0`）时，先按未验证（`quality_unverified`）使用首选并最多等待 `15s`（`championColdStartMaxWait`）；若首选首个探测失败（`Samples > 0 && LastFailed`）或等待超过 `15s` 仍无样本且已有其他可用候选，立即改选最佳候选（`quality_initial_best`）；故障切换和代次变化不等待。显式首选已有可用结果、可靠性同级时，首次选择直接驻留首选（`quality_initial_preferred`），其他候选仍要按普通晋级门槛、票数和冷却才替换它；首选不在观测范围、已确认故障或可靠性更差时按综合分选最佳候选（`quality_initial_best`）。现任只是缺少新观测时保留选择并暂停晋级；全不可用时返回空 tag 交给 fallback。
 
 ```text
 P = healthcheck 均值 + healthPingJitterScale × 波动
@@ -64,12 +66,12 @@ D 同时考虑均值与波动的增长。F/L 按有效样本数、时间覆盖�
 
 普通晋级默认需要 4 票，且从首票起持续至少 20 秒；preferred 接近回切默认需要 6 票，持续至少 30 秒。性能切换间隔至少 30 秒。每个 5s 周期最多计一票，每票都要有与本次判断有关的新观测。一票只消耗它实际使用的观测：探测票消耗现任探测样本和挑战者证据，运行时票只消耗现任运行时证据，未用的观测留给后续同类票；现任的每个观测在整个擂主任期内最多支撑一票，切换类别变化、优势中断或评估中断后重新累计也不能再用。普通晋级有两种票型：
 
-- 探测票（`probe`）：现任有新的探测样本，挑战者有新证据，并且用现任最新一次探测代替 P 后，挑战者仍领先晋级门槛（最新一次探测失败或挑战者可靠性等级更好也算领先）。探测间隔较长时窗口只有 2–3 个样本，单个慢样本会让 P 在整个探测有效期内偏高；最新样本恢复后就不再计票，所以单个慢样本最多计一票。探测票按探测节奏累计：探测间隔 29s 时普通晋级约需 1.5 分钟，10s 时约 30 秒。
-- 运行时票（`runtime`）：现任有新的运行时证据（实际 RTT、握手、失败或 loss），并且双方运行时分量 `D + max(F, L)` 的差距本身（滚动分与近期分）达到晋级门槛，或挑战者可靠性等级更好。此时备用候选只需新鲜，票按 5s 周期累计，约 20 秒切换。现任实际 RTT 只略高于基线时，运行时证据与本次劣势无关，不计运行时票。
+- 探测票（`probe`）：现任有新的探测样本，挑战者有新证据，并且满足以下条件之一：用现任最新一次探测代替 P 后挑战者仍领先晋级门槛；现任最新一次探测高于等于自身均值（`probe.Mean > 0 && probe.Latest >= probe.Mean`，让持续高抖动现任可以被稳定候选替换）；现任最新一次探测失败；或挑战者可靠性等级更好。探测间隔较长时窗口只有 2–3 个样本，单个慢样本会让 P 在整个探测有效期内偏高；最新样本回落到均值以下且不再落后门槛后就停止补票，因此单次尖峰最多计一票。探测失败置信度满权重基数为 4 个样本，探测触发可靠性降级（`rank=1`）需满足 `Failures >= 2 && Samples >= 3 && rate >= 0.05`，且探测失败不再写入 `runtimeEvidence`，不会同时触发 `runtime` 票。探测票按探测节奏累计：探测间隔 29s 时普通晋级约需 1.5 分钟，10s 时约 30 秒。
+- 运行时票（`runtime`）：现任有新的运行时证据（实际 RTT、握手、传输失败或 loss，不含主动探测失败），并且双方运行时分量 `D + max(F, L)` 的差距本身（滚动分与近期分）达到晋级门槛，或挑战者可靠性等级更好。此时备用候选只需新鲜，票按 5s 周期累计，约 20 秒切换。现任实际 RTT 只略高于基线时，运行时证据与本次劣势无关，不计运行时票。
 
-preferred 接近回切只计探测票，只要求现任有新的探测样本、首选有新证据，不比较最新样本。重复读取、无关线路更新、单次旧尖峰都不能补足票数；长于 10 秒没有评估会重新累计。同类晋级中挑战者轮换（例如两个相近的快节点交替领先）时保留总票数，但每一票仍按上面的规则要求新观测；每个挑战者单独记录已计票证据，轮换回来时要有自己的新证据才计探测票。晋级目标自身至少要拿到门槛一半的票（向上取整，普通晋级默认 2 票），只在最后一轮领先的候选不能兑现其他挑战者的票。切换类别变化时重新累计。探测稀疏时会更慢，不能保证固定 20–30 秒切换。
+preferred 接近回切只计探测票，只要求现任有新的探测样本、首选有新证据，不比较最新样本。重复读取、无关线路更新、单次旧尖峰都不能补足票数；长于 `max(60 秒, 探测有效窗口)` 没有评估会重新累计（稳态快速路径也会刷新 `lastEvaluation`，稀疏流量下仍可正常累计探测票）。同类晋级中挑战者轮换（例如两个相近的快节点交替领先）时保留总票数，但每一票仍按上面的规则要求新观测；每个挑战者单独记录已计票证据，轮换回来时要有自己的新证据才计探测票。晋级目标自身至少要拿到门槛一半的票（向上取整，普通晋级默认 2 票），只在最后一轮领先的候选不能兑现其他挑战者的票。切换类别变化时重新累计。探测稀疏时会更慢，不能保证固定 20–30 秒切换。
 
-10 秒内两个独立、连续的同阶段物理连接故障，或两个不同周期的连续 healthcheck 失败，可确认不可用；明确故障在下一次新流选择时跳过性能冷却。握手失败、已建立连接故障和 healthcheck 分开累计，不能相加成“两次”。新握手成功只恢复握手阶段；本地 healthcheck 成功可验证已建立传输路径。恢复要求对应阶段 3 个不同有效周期成功，仅恢复比较资格。握手阶段失败后，现有 healthcheck 会临时绕过 mux/xmux，使用独立连接验证；完成后关闭该私有 H3 客户端。
+25 秒内两个独立、连续的新建连接握手故障，10 秒内两个独立、连续的已建立连接异常关闭，或两个不同周期的连续 healthcheck 失败，可确认不可用；明确故障在下一次新流选择时跳过性能冷却。握手失败、已建立连接故障和 healthcheck 分开累计，不能相加成“两次”。新握手成功只恢复握手阶段；本地 healthcheck 成功可验证已建立传输路径。恢复要求对应阶段 3 个不同有效周期成功，仅恢复比较资格；恢复为 `available` 且统计窗口内无失败时清空陈旧 `reason`。握手阶段失败后，现有 healthcheck 会临时绕过 `preConns` 与 mux/xmux，使用独立连接验证；完成后关闭该私有客户端。
 
 ### 丢包与日志
 
@@ -77,7 +79,7 @@ preferred 接近回切只计探测票，只要求现任有新的探测样本、�
 
 初值为 `L = 500ms × 权重 × min(1, 判失压力 / 5%)`。5% 是归一化参考，不是判死线；持续 loss 可推动性能切换，单次尖峰恢复后不能继续累计持续劣化票。协议栈负责重发与拥塞控制；Champion 只改变后续新流的选择。
 
-质量日志以 `champion quality` 开头，包含 `balancer`、`mode`、`reason`、旧/新分数、可用性状态、`old_last_failure`、可靠性等级、P/D/F/L 成本、`probe_ms`、`transport_rtt_ms`、`sender=client`、发送/判失计数、修正标记、更新时间、已用证据时间（`current_evidence_at`、`candidate_evidence_at`、`runtime_evidence_at`）、本次票型（`vote`：`none`、`probe`、`runtime` 或 `probe+runtime`）、总票数与门槛（`wins`/`required_wins`）、当前挑战者自身票数与门槛（`challenger_wins`/`challenger_required_wins`）以及冷却。缺失时延或分数打印 `unknown`；旧擂主不在候选集时（例如首次选择），旧擂主字段打印 `none`。时间字段使用不含空格的 RFC3339 毫秒格式，缺失时打印 `none`；`evidence_at` 是选中线路的综合证据时间，与状态接口候选的 `evidence_at` 同源，不是本票所用的观测；三个已用证据时间与状态接口同名字段同源，是本次决策后的值，晋级日志中记录的是被替换现任最后一票所用的观测。`old_last_failure` 是旧擂主最近一次探测失败原因，带引号，线路恢复后不清空，不等于本次决策的 `reason`。日志级别：稳态与观察为 Debug；shadow 中的建议变化为 Info；select 中替换已有擂主为 Warning，首次选择为 Info。切换理由包括 `quality_unverified`、`quality_initial_preferred`、`quality_initial_best`、`quality_failover`、`quality_promoted`、`preferred_near`；`shadow` 中的新 tag 是建议结果。评分不依赖日志级别，正常稳态不会逐请求重复打印质量决定。
+质量日志以 `champion quality` 开头，包含 `balancer`、`mode`、`reason`、旧/新分数、可用性状态、`old_last_failure`、可靠性等级、P/D/F/L 成本、`probe_ms`、`transport_rtt_ms`、`sender=client`、发送/判失计数、修正标记、更新时间、已用证据时间（`current_evidence_at`、`candidate_evidence_at`、`runtime_evidence_at`）、本次票型（`vote`：`none`、`probe`、`runtime` 或 `probe+runtime`）、总票数与门槛（`wins`/`required_wins`）、当前挑战者自身票数与门槛（`challenger_wins`/`challenger_required_wins`）以及冷却。缺失时延或分数打印 `unknown`；旧擂主不在候选集时（例如首次选择），旧擂主字段打印 `none`。时间字段使用不含空格的 RFC3339 毫秒格式，缺失时打印 `none`；`evidence_at` 是选中线路的综合证据时间，与状态接口候选的 `evidence_at` 同源，不是本票所用的观测；三个已用证据时间与状态接口同名字段同源，是本次决策后的值，晋级日志中记录的是被替换现任最后一票所用的观测。`old_last_failure` 是旧擂主最近一次失败原因，带引号，线路恢复为 `available` 且统计窗口内无失败后清空，不等于本次决策的 `reason`。日志级别：稳态与观察为 Debug；shadow 中的建议变化为 Info；select 中替换已有擂主为 Warning，首次选择为 Info。切换理由包括 `quality_unverified`、`quality_initial_preferred`、`quality_initial_best`、`quality_failover`、`quality_promoted`、`preferred_near`；`shadow` 中的新 tag 是建议结果。评分不依赖日志级别，正常稳态不会逐请求重复打印质量决定。
 
 `qualityMode` 为 `shadow` 或 `select`，但 observatory 不提供质量数据时，启动时记录一次 Warning（`champion quality mode unavailable`，`effective_mode=off`），并按 `off` 运行。
 
@@ -163,7 +165,9 @@ Champion 每次选择时会先构造三个角色：
 
 - `preferred`：若 `strategy.settings.preferredTag` 命中候选集则优先用该 tag；否则退回候选数组中的第一个 tag
 - `anchor`：当前 champion 仍可用时，继续沿用当前 champion；当前 champion 不可用时退回 preferred
-- `best`：当前所有 alive candidate 中综合分数最低的 tag
+- `best`：当前所有存活候选中综合分数最低的 tag；当 observatory 已有观测状态时，未出现在观测结果中的候选（默认 500ms）不能击败或挑战已观测存活的候选
+
+此外，在启用 observatory 时，未配置 `fallbackTag` 的 `roundrobin` 与 `random` 策略也会跳过已判死的候选；仅当所有候选都不可用时回退到全候选列表，避免返回空 tag。
 
 代码路径：
 
@@ -214,7 +218,7 @@ Champion 会返回空 tag，由 balancer 的 `fallbackTag` 接管。
 - runtime feedback 只刷新 `LastTryTime` / `LastSeenTime`，不产生新测量，因此时间戳变化不计票
 - 连续两轮测量的分数完全相同时只计一票，极少数情况下晋级会多等一轮
 - challenger 可以轮换：只要每次观测都有 candidate 满足第一层条件就继续累计总票数；任一次观测不满足即清零
-- 每一票同时记给本轮的晋级目标：通常是 best；当前 champion 不是 preferred，且 preferred 与 best 满足 4.2 的第一层条件时记给 preferred
+- 每一票同时记给本轮的晋级目标：通常是 best；当前 champion 不是 preferred，且 preferred 与 best 满足 4.2 的第一层条件时记给 preferred，且 `championDuelKey` 绑定 preferred 自身分值而非 best 分值
 - 总票数达到 `candidateObservationCount` 时，只有本轮目标可以晋级，并且它自己至少要有一半票（向上取整；默认 4 票中至少 2 票）。只在最后一轮领先的候选不能兑现其他候选攒下的票，只会继续观察
 - 晋级或 anchor 变化后胜场清零
 
@@ -306,7 +310,7 @@ Champion 本身只读 observatory 结果，业务成功与失败通过 runtime f
 - `common/session/outbound_signal.go`
 - `app/dispatcher/outbound_feedback.go`
 
-失败信号带 `Cause` 字段保存原始错误。`app/observatory/runtime_feedback.go::isGracefulCloseFailure` 在 overlay 之前拦掉 QUIC/h3 的优雅关闭：错误码 0 与 0x100（`H3_NO_ERROR`）只表示该连接按协议正常结束，不累加失败 streak。典型场景是 vless 出站读取客户端 XUDP 流时拿到入站侧的 0x100：那是入站收流结束，不是出站线路故障。`transport/internet/splithttp/quality.go::quicQualityFailure` 对拨号侧使用同一判定。
+失败信号带 `Cause` 字段保存原始错误。目标侧拒绝与出站协议能力限制通过 `common/session/outbound_signal.go::MarkOutboundTargetOrCapabilityError` 标记为非链路故障，不向 observatory 上报失败信号，包括 HTTP CONNECT 目标策略拒绝状态码（`400/403/404/405/409/410/451/502/504`，而 `401/407/429/500/503` 仍计为代理链路故障）、HTTP 出站收到 UDP 请求以及 VLESS XTLS/XUDP 拒绝 UDP/443。UDP 拨号不再在 `DialSystem` 本地创建 socket 时上报 `dial_success`。`app/observatory/runtime_feedback.go::isGracefulCloseFailure` 在 overlay 之前拦掉 QUIC/h3 的优雅关闭：错误码 0 与 0x100（`H3_NO_ERROR`）只表示该连接按协议正常结束，不累加失败 streak。主动健康检查带有 `WithProbeContext` 标记，不会挂载业务反馈 tracker。`transport/internet/splithttp/quality.go::quicQualityFailure` 对拨号侧使用同一判定。
 
 ### 6.2 当前恢复与失败门槛
 
@@ -317,9 +321,10 @@ Champion 本身只读 observatory 结果，业务成功与失败通过 runtime f
 
 当前语义是：
 
-- 冷启动时首个成功即可把 synthetic 状态拉成 alive
+- 只有 `relay_success` 会清零 `FailureStreak`、累加 `SuccessStreak` 或合成/恢复 `Alive = true`；`dial_success` 仅证明底层建连，不重置失败连击，也不把死节点拉活
+- 冷启动时首个 `relay_success` 即可把 synthetic 状态拉成 alive（默认合成时延 `500ms`）
 - 稳定期 2 次失败判 down
-- down 之后 7 次成功恢复 alive
+- down 之后 7 次 `relay_success` 恢复 alive；若底层基础状态为 `deadDelayMs`（`99999999`）或全失败 `HealthPing`，恢复时会替换为 `500ms` 并清除全失败 `HealthPing`
 
 ### 6.3 较新的 probe 或 health ping 如何影响 overlay
 
@@ -329,15 +334,7 @@ Champion 本身只读 observatory 结果，业务成功与失败通过 runtime f
 - `app/observatory/runtime_feedback.go::(*runtimeFeedbackState).resetFromBase`
 - `app/observatory/runtime_feedback.go::(*runtimeFeedbackOverlay).applyToStatus`
 
-burst observatory 会把 `LastUpdateUnixNano` 一起传给 overlay，代码在：
-
-- `app/observatory/burst/burstobserver.go::(*Observer).ReportOutboundSignal`
-- `app/observatory/burst/burstobserver.go::(*Observer).baseStatusSnapshotForTagLocked`
-
-这条语义的效果是：
-
-- 旧失败不会跨越新的探测周期继续累计
-- 新探测之后的单次失败，会从新的 streak 周期重新开始计数
+standard observatory 通过 `timestamps` 记录纳秒级探测更新时间，burst observatory 通过 `LastUpdateUnixNano` 传入纳秒级更新时间，两者在写入信号和合并快照时均比较最新基础状态，避免同秒内较新探测被旧业务失败覆盖，或在未触发 `GetObservation` 时跨探测周期累加旧失败连击。全失败 `HealthPing`（`All == Fail`）不再被视为曾经存活（`EverAlive`）。
 
 ## 7. 配置入口
 

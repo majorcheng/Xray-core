@@ -151,21 +151,48 @@ func TestChampionQualityColdStartWithoutPendingPreferred(t *testing.T) {
 	}
 }
 
-// 首选首个探测偶发失败时继续等待，不让一次失败决定首次选择；拿到成功结果才结束等待并按首选驻留。
+// 首选首个探测明确失败时：其他候选已有健康结果则立即启用最佳候选，不再阻塞流量；
+// 若其他候选也尚未就绪，则暂留首选并在其恢复后按首选驻留。
 func TestChampionQualityColdStartRetriesFailedPreferred(t *testing.T) {
-	s := newQualityChampion()
 	tags := []string{"a", "b"}
 	at := time.Unix(1000, 0)
-	failed := pendingPreferredSnapshot(at, 484*time.Millisecond)
-	failed.Outbounds[0].Probe = extension.QualityLatency{Samples: 1, Failures: 1, LastFailed: true, Updated: at, FreshUntil: at.Add(time.Minute)}
-	if got := s.pickQuality(tags, failed); got != "a" || s.qualityState.reason != "quality_unverified" || !s.qualityState.tentative {
-		t.Fatalf("first failure: got %s reason=%s tentative=%v", got, s.qualityState.reason, s.qualityState.tentative)
-	}
-	// 首选恢复结果后按冷启动规则驻留，即使比 b 慢。
-	ready := championQualitySnapshot(at.Add(extension.QualityInterval), 320*time.Millisecond, 300*time.Millisecond)
-	if got := s.pickQuality(tags, ready); got != "a" || s.qualityState.reason != "quality_initial_preferred" || s.qualityState.tentative {
-		t.Fatalf("recovered: got %s reason=%s tentative=%v", got, s.qualityState.reason, s.qualityState.tentative)
-	}
+
+	t.Run("yields to healthy best on first probe failure", func(t *testing.T) {
+		s := newQualityChampion()
+		failed := pendingPreferredSnapshot(at, 484*time.Millisecond)
+		failed.Outbounds[0].Probe = extension.QualityLatency{Samples: 1, Failures: 1, LastFailed: true, Updated: at, FreshUntil: at.Add(time.Minute)}
+		if got := s.pickQuality(tags, failed); got != "b" || s.qualityState.reason != "quality_initial_best" || s.qualityState.tentative {
+			t.Fatalf("first failure with healthy best: got %s reason=%s tentative=%v", got, s.qualityState.reason, s.qualityState.tentative)
+		}
+	})
+
+	t.Run("retries when no other candidate is ready", func(t *testing.T) {
+		s := newQualityChampion()
+		failed := extension.OutboundQualitySnapshot{
+			Time: at, Epoch: at.UnixNano() / int64(extension.QualityInterval), Version: 1,
+			Outbounds: []extension.OutboundQuality{
+				{Tag: "a", Generation: 1, State: extension.QualityUnknown, Probe: extension.QualityLatency{Samples: 1, Failures: 1, LastFailed: true, Updated: at, FreshUntil: at.Add(time.Minute)}},
+				{Tag: "b", Generation: 1, State: extension.QualityUnknown},
+			},
+		}
+		if got := s.pickQuality(tags, failed); got != "a" || s.qualityState.reason != "quality_unverified" || !s.qualityState.tentative {
+			t.Fatalf("no best ready: got %s reason=%s tentative=%v", got, s.qualityState.reason, s.qualityState.tentative)
+		}
+		ready := championQualitySnapshot(at.Add(extension.QualityInterval), 320*time.Millisecond, 300*time.Millisecond)
+		if got := s.pickQuality(tags, ready); got != "a" || s.qualityState.reason != "quality_initial_preferred" || s.qualityState.tentative {
+			t.Fatalf("recovered: got %s reason=%s tentative=%v", got, s.qualityState.reason, s.qualityState.tentative)
+		}
+	})
+
+	t.Run("stops waiting after cold start wait ceiling", func(t *testing.T) {
+		s := newQualityChampion()
+		if got := s.pickQuality(tags, pendingPreferredSnapshot(at, 300*time.Millisecond)); got != "a" || !s.qualityState.tentative {
+			t.Fatalf("initial pending: got %s tentative=%v", got, s.qualityState.tentative)
+		}
+		if got := s.pickQuality(tags, pendingPreferredSnapshot(at.Add(championColdStartMaxWait), 300*time.Millisecond)); got != "b" || s.qualityState.reason != "quality_initial_best" || s.qualityState.tentative {
+			t.Fatalf("after wait ceiling: got %s reason=%s tentative=%v", got, s.qualityState.reason, s.qualityState.tentative)
+		}
+	})
 }
 
 // 现任故障时立即切到已知的最佳候选，不等待首选的首个结果。

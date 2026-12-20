@@ -92,15 +92,17 @@ const (
 )
 
 // Stats 只用于 Attached，回调必须是无网络 I/O 的连接快照读取。
+// SkipConnectLatency 为真时（如 TCP/H2 上行连接）只参与连接健康状态机，不混入 QUIC 握手时延基线。
 type TransportQualityEvent struct {
-	ID       uint64
-	Kind     TransportQualityEventKind
-	Duration time.Duration
-	Failed   bool
-	Reason   string
-	Peer     string
-	Stats    func() TransportQualitySample
-	Sample   *TransportQualitySample
+	ID                 uint64
+	Kind               TransportQualityEventKind
+	Duration           time.Duration
+	Failed             bool
+	SkipConnectLatency bool
+	Reason             string
+	Peer               string
+	Stats              func() TransportQualitySample
+	Sample             *TransportQualitySample
 }
 
 // OutboundQualityReporter 随一个 outbound handler 生存，Close 后的迟到事件被忽略。

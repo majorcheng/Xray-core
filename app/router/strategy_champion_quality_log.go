@@ -45,7 +45,7 @@ func qualityTimeText(t time.Time) string {
 	return t.Format("2006-01-02T15:04:05.000Z07:00")
 }
 
-// qualityFailureText 加引号输出最近一次探测失败原因；该原因不会在恢复后清空。
+// qualityFailureText 加引号输出最近一次失败原因；节点完全恢复且窗口内无失败后清空。
 func qualityFailureText(reason string) string {
 	if reason == "" {
 		return "none"

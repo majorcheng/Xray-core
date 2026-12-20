@@ -127,10 +127,7 @@ func (br *BalancingRule) Build(ctx context.Context, ohm outbound.Manager, observ
 	if needsObserver && observer == nil {
 		return nil, errors.New("balancing strategy ", br.Strategy, " requires an observatory")
 	}
-	var fallbackObserver observatory.Observatory
-	if br.FallbackTag != "" {
-		fallbackObserver = observer
-	}
+	keepAllWhenDead := br.FallbackTag == ""
 	switch strategy {
 	case "leastping":
 		return &Balancer{
@@ -142,7 +139,7 @@ func (br *BalancingRule) Build(ctx context.Context, ohm outbound.Manager, observ
 	case "roundrobin":
 		return &Balancer{
 			selectors:   br.OutboundSelector,
-			strategy:    &RoundRobinStrategy{ctx: ctx, observatory: fallbackObserver},
+			strategy:    &RoundRobinStrategy{ctx: ctx, observatory: observer, keepAllWhenDead: keepAllWhenDead},
 			fallbackTag: br.FallbackTag,
 			ohm:         ohm,
 		}, nil
@@ -208,7 +205,7 @@ func (br *BalancingRule) Build(ctx context.Context, ohm outbound.Manager, observ
 			selectors:   br.OutboundSelector,
 			ohm:         ohm,
 			fallbackTag: br.FallbackTag,
-			strategy:    &RandomStrategy{ctx: ctx, observatory: fallbackObserver},
+			strategy:    &RandomStrategy{ctx: ctx, observatory: observer, keepAllWhenDead: keepAllWhenDead},
 		}, nil
 	default:
 		return nil, errors.New("unrecognized balancer type")

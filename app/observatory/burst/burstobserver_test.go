@@ -157,3 +157,24 @@ func TestBurstObserverNewHealthPingClearsOldFailureStreak(t *testing.T) {
 		t.Fatal("expected failure streak to restart after newer health ping")
 	}
 }
+
+func TestBurstObserverAllFailHealthPingRecoveryUsesSyntheticDelay(t *testing.T) {
+	observer := newMonitoredBurstObserver()
+	observer.hp.PutResult("proxy-a", rttFailed)
+	time.Sleep(2 * time.Millisecond)
+
+	// 全失败 HealthPing 不应视为 EverAlive，且经业务转发恢复后应清除全失败 HealthPing 并使用 500ms 默认时延。
+	for i := 0; i < 7; i++ {
+		observer.ReportOutboundSignal(&extension.OutboundSignal{OutboundTag: "proxy-a", Kind: extension.OutboundSignalRelaySuccess})
+	}
+	result := observer.createResultLocked()
+	if len(result) != 1 || !result[0].Alive {
+		t.Fatalf("expected outbound to recover alive, got %+v", result)
+	}
+	if result[0].Delay != 500 {
+		t.Fatalf("expected recovered delay=500, got %d", result[0].Delay)
+	}
+	if result[0].HealthPing != nil {
+		t.Fatalf("expected zero-average all-fail HealthPing to be cleared on recovery, got %+v", result[0].HealthPing)
+	}
+}

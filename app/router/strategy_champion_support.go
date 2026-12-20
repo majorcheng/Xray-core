@@ -168,14 +168,29 @@ func (o *championObservation) anchor(lastTag string) (string, int64) {
 	return preferredTag, preferredDelay
 }
 
+func (o *championObservation) isObservedAlive(tag string) bool {
+	if o.statusMap == nil {
+		return true
+	}
+	status, found := o.statusMap[tag]
+	return found && status.Alive
+}
+
 func (o *championObservation) best() (string, int64) {
 	bestTag := ""
 	bestDelay := championInfiniteDelay
+	bestObserved := false
 	for _, tag := range o.tags {
 		delay := o.delayScore(tag)
-		if delay < bestDelay {
+		if delay == championInfiniteDelay {
+			continue
+		}
+		observed := o.isObservedAlive(tag)
+		// 已探测存活的候选优先于未探测默认 500ms 候选；仅当无已探测存活候选时才回退未探测候选。
+		if bestTag == "" || (observed && !bestObserved) || (observed == bestObserved && delay < bestDelay) {
 			bestDelay = delay
 			bestTag = tag
+			bestObserved = observed
 		}
 	}
 	return bestTag, bestDelay
@@ -184,12 +199,13 @@ func (o *championObservation) best() (string, int64) {
 func (o *championObservation) challengerWins(anchorTag string, anchorDelay int64, bestTag string, bestDelay int64) bool {
 	return bestTag != "" &&
 		bestTag != anchorTag &&
+		o.isObservedAlive(bestTag) &&
 		bestDelay < (anchorDelay*championMinRelativeImprovement/championRelativeImprovementDiv) &&
 		bestDelay < (anchorDelay-championMinAbsoluteImprovement)
 }
 
 func (o *championObservation) preferredCanReclaim(preferredTag string, preferredDelay int64, anchorTag string, anchorDelay int64) bool {
-	if preferredTag == "" || preferredTag == anchorTag || preferredDelay == championInfiniteDelay {
+	if preferredTag == "" || preferredTag == anchorTag || preferredDelay == championInfiniteDelay || !o.isObservedAlive(preferredTag) {
 		return false
 	}
 	if preferredDelay > anchorDelay &&
