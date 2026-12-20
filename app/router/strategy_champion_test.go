@@ -132,7 +132,7 @@ func TestChampionStrategySwitchLogChallengerPromoted(t *testing.T) {
 			setChampionDelays(strategy, 400, 80+i)
 			strategy.PickOutbound([]string{"a", "b"})
 		}
-		requireLogLine(t, logs, "[Info]",
+		requireLogLine(t, logs, "[Warning]",
 			"champion switched balancer=auto reason=no_previous_champion old_tag=none new_tag=a old_score_ms=none new_score_ms=400")
 		requireLogLine(t, logs, "[Warning]",
 			"champion switched balancer=auto reason=challenger_promoted old_tag=a new_tag=b old_score_ms=400 new_score_ms=83")

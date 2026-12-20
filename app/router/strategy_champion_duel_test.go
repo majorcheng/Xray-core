@@ -357,7 +357,7 @@ func TestChampionStrategyFallbackLogsTransitions(t *testing.T) {
 		strategy.PickOutbound([]string{"a", "b"})
 		requireLogLine(t, logs, "[Warning]",
 			`champion fallback to round robin balancer=auto cause=observation_error quality_mode=off error="store closed"`)
-		requireLogLine(t, logs, "[Info]", "champion fallback ended balancer=auto cause=observation_error champion=a")
+		requireLogLine(t, logs, "[Warning]", "champion fallback ended balancer=auto cause=observation_error champion=a")
 		if n := countLogLines(logs, "champion fallback to round robin"); n != 1 {
 			t.Fatalf("fallback should log once per cause, got=%d logs=%s", n, logs.text())
 		}

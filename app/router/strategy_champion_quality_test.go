@@ -373,7 +373,7 @@ func TestChampionQualityLogFormat(t *testing.T) {
 	at := time.Unix(1000, 0)
 	withLogCapture(t, func(logs *captureLogHandler) {
 		s.pickQuality(tags, championQualitySnapshot(at, 100*time.Millisecond, 200*time.Millisecond))
-		requireLogLine(t, logs, "[Info]",
+		requireLogLine(t, logs, "[Warning]",
 			"champion quality balancer=auto mode=select reason=quality_initial_best old_tag=none new_tag=a",
 			"old_score_ms=none", "old_state=none", "old_last_failure=none", "old_reliability_rank=none",
 			"old_components_ms[P,D,F,L]=none", "probe_updated="+qualityTimeText(at), "rtt_updated=none",

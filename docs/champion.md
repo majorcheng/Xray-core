@@ -18,7 +18,7 @@
 
 `probeURL` 应替换为你已有的、由 server 本地直接返回 2xx（如 204）的 healthcheck，并保留其 server 路由。将 `preferredTag` 改为实际偏好出站。示例 `network: "tcp,udp"` 是兜底规则，应放在现有直连、拦截等更具体的规则之后；也可将其条件改为仅匹配需要自动选路的入站或业务。
 
-想先观察建议，可设为 `shadow`，并使用 `info` 日志级别；需要查看保留现任的原因时使用 `debug`。既有 `fallbackTag` 和人工 override 仍按 Balancer 的原规则处理。`preferredMaxDelayGap` 只影响旧模式；新模式使用下面固定的接近条件。
+想先观察建议，可设为 `shadow`，使用默认 `warning` 日志级别即可看到建议变化；需要查看保留现任的原因时使用 `debug`。既有 `fallbackTag` 和人工 override 仍按 Balancer 的原规则处理。`preferredMaxDelayGap` 只影响旧模式；新模式使用下面固定的接近条件。
 
 ### 通过 `/debug/vars` 查看 Champion
 
@@ -79,7 +79,7 @@ preferred 接近回切只计探测票，只要求现任有新的探测样本、�
 
 初值为 `L = 500ms × 权重 × min(1, 判失压力 / 5%)`。5% 是归一化参考，不是判死线；持续 loss 可推动性能切换，单次尖峰恢复后不能继续累计持续劣化票。协议栈负责重发与拥塞控制；Champion 只改变后续新流的选择。
 
-质量日志以 `champion quality` 开头，包含 `balancer`、`mode`、`reason`、旧/新分数、可用性状态、`old_last_failure`、可靠性等级、P/D/F/L 成本、`probe_ms`、`transport_rtt_ms`、`sender=client`、发送/判失计数、修正标记、更新时间、已用证据时间（`current_evidence_at`、`candidate_evidence_at`、`runtime_evidence_at`）、本次票型（`vote`：`none`、`probe`、`runtime` 或 `probe+runtime`）、总票数与门槛（`wins`/`required_wins`）、当前挑战者自身票数与门槛（`challenger_wins`/`challenger_required_wins`）以及冷却。缺失时延或分数打印 `unknown`；旧擂主不在候选集时（例如首次选择），旧擂主字段打印 `none`。时间字段使用不含空格的 RFC3339 毫秒格式，缺失时打印 `none`；`evidence_at` 是选中线路的综合证据时间，与状态接口候选的 `evidence_at` 同源，不是本票所用的观测；三个已用证据时间与状态接口同名字段同源，是本次决策后的值，晋级日志中记录的是被替换现任最后一票所用的观测。`old_last_failure` 是旧擂主最近一次失败原因，带引号，线路恢复为 `available` 且统计窗口内无失败后清空，不等于本次决策的 `reason`。日志级别：稳态与观察为 Debug；shadow 中的建议变化为 Info；select 中替换已有擂主为 Warning，首次选择为 Info。切换理由包括 `quality_unverified`、`quality_initial_preferred`、`quality_initial_best`、`quality_failover`、`quality_promoted`、`preferred_near`；`shadow` 中的新 tag 是建议结果。评分不依赖日志级别，正常稳态不会逐请求重复打印质量决定。
+质量日志以 `champion quality` 开头，包含 `balancer`、`mode`、`reason`、旧/新分数、可用性状态、`old_last_failure`、可靠性等级、P/D/F/L 成本、`probe_ms`、`transport_rtt_ms`、`sender=client`、发送/判失计数、修正标记、更新时间、已用证据时间（`current_evidence_at`、`candidate_evidence_at`、`runtime_evidence_at`）、本次票型（`vote`：`none`、`probe`、`runtime` 或 `probe+runtime`）、总票数与门槛（`wins`/`required_wins`）、当前挑战者自身票数与门槛（`challenger_wins`/`challenger_required_wins`）以及冷却。缺失时延或分数打印 `unknown`；旧擂主不在候选集时（例如首次选择），旧擂主字段打印 `none`。时间字段使用不含空格的 RFC3339 毫秒格式，缺失时打印 `none`；`evidence_at` 是选中线路的综合证据时间，与状态接口候选的 `evidence_at` 同源，不是本票所用的观测；三个已用证据时间与状态接口同名字段同源，是本次决策后的值，晋级日志中记录的是被替换现任最后一票所用的观测。`old_last_failure` 是旧擂主最近一次失败原因，带引号，线路恢复为 `available` 且统计窗口内无失败后清空，不等于本次决策的 `reason`。日志级别：稳态与观察为 Debug；所有首次选择、select 切换及 shadow 建议变化均为 Warning（全局 `loglevel: "warning"` 即可看到，无需开启全局 `info`）。切换理由包括 `quality_unverified`、`quality_initial_preferred`、`quality_initial_best`、`quality_failover`、`quality_promoted`、`preferred_near`；`shadow` 中的新 tag 是建议结果。评分不依赖日志级别，正常稳态不会逐请求重复打印质量决定。
 
 `qualityMode` 为 `shadow` 或 `select`，但 observatory 不提供质量数据时，启动时记录一次 Warning（`champion quality mode unavailable`，`effective_mode=off`），并按 `off` 运行。
 
@@ -157,7 +157,7 @@ Champion 会退化为普通轮询。
 - 若 `strategy.settings.preferredTag` 命中候选集，且当前还没有既有 champion，或旧 champion 已不在当前候选集，则首轮 round-robin fallback 会先从它启动
 - 后续请求再继续按候选数组顺序轮转
 
-observatory 读取失败或返回不支持的结果时，同样退化为轮询。轮询每次请求都会换 tag，因此不逐次记录切换：进入回退或回退原因变化时记录一次 Warning（`champion fallback to round robin`），恢复使用观测结果时记录一次 Info（`champion fallback ended`）。字段见第 13 节。
+observatory 读取失败或返回不支持的结果时，同样退化为轮询。轮询每次请求都会换 tag，因此不逐次记录切换：进入回退或回退原因变化时记录一次 Warning（`champion fallback to round robin`），恢复使用观测结果时也记录一次 Warning（`champion fallback ended`）。字段见第 13 节。
 
 ### 3.2 有 observatory 时
 
@@ -674,7 +674,7 @@ champion switched balancer=<tag> reason=<reason> old_tag=<tag|none> new_tag=<tag
 ```
 
 - `*_score_ms` 是第 5 节的综合分数，不是实测延迟；`dead` 表示 observatory 判定不可用，`unknown` 表示没有观测（算法按 500ms 参与比较）或旧擂主已不在候选集，`none` 表示没有对应擂主
-- 旧擂主为空（启动、规则重载、全部失效后恢复）时用 Info，其余切换用 Warning
+- 所有切换日志（含启动、规则重载、全部失效后恢复的首次选择）均使用 Warning 级别，便于全局 `loglevel: "warning"` 下追踪选路变化
 - tag 字段（`balancer`、`old_tag`、`new_tag`、`champion`、`challenger`）在没有对应 tag 时输出 `none`；tag 本身是 `none`，或含空白、`=`、引号、不可打印字符时加引号输出，例如 `new_tag="out us"`
 
 当前 `reason` 包括：

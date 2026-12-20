@@ -292,7 +292,7 @@ unavailable 后首次对应阶段成功只进入 recovering，3 个不同有效�
 
 原 access log 的 `delay` 继续表示 observatory 快照：当前部署的主动部分来自本地 healthcheck，但旧 runtime overlay 仍可能影响该字段，不能把它一律当作纯 probe 样本。新质量日志应分别标注 `probe`、`transport_rtt`、`loss_pressure`、`score`、状态、样本数、年龄和 reason；不能把总分打印成实测 delay，也不需要等待每条用户请求完成再补日志。日志级别关闭不影响聚合，不逐包打印。
 
-切换日志解释旧/新出站、切换类别、可靠性、P/D/F/L 成本、改善门槛、有效胜场与冷却。证据记录更新时间及 healthcheck 有效截止时间，缺失时延显示 unknown。每周期 Debug 记录稳定/观察状态，切换使用 Warning（select）或 Info（shadow）；没有旧擂主的首次选择不是故障切换，使用 Info。不逐包打印。
+切换日志解释旧/新出站、切换类别、可靠性、P/D/F/L 成本、改善门槛、有效胜场与冷却。证据记录更新时间及 healthcheck 有效截止时间，缺失时延显示 unknown。每周期 Debug 记录稳定/观察状态，所有首次选择、select 切换与 shadow 建议变化均使用 Warning（便于全局 `loglevel: "warning"` 下查看而不引入逐连接 Info 日志）。不逐包打印。
 
 采样器在首次启用后随 observatory 实例生存。热重载切回 off 停止新规则参与选择，但已有采样器直到实例关闭才退出；首版不增加消费者引用计数。
 

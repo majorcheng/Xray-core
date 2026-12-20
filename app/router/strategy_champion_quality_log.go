@@ -63,11 +63,8 @@ func qualityLatencyText(m extension.QualityLatency, now time.Time) string {
 func (s *ChampionStrategy) logQualityDecision(mode, reason, vote, oldTag, newTag string, old, next, challenger championQualityCandidate, decision championQualityState) {
 	log := errors.LogDebug
 	if oldTag != newTag {
-		log = errors.LogInfo
-		// 首次选择不是故障切换，只有 select 模式下替换已有擂主才告警。
-		if mode == ChampionQualitySelect && oldTag != "" {
-			log = errors.LogWarning
-		}
+		// 首次选择、运行期切换与 shadow 建议变化均用 Warning，便于全局 loglevel=warning 下可见。
+		log = errors.LogWarning
 	}
 	now := decision.lastEvaluation
 	count := s.Settings.normalized().CandidateObservationCount

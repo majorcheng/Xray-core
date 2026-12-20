@@ -213,12 +213,7 @@ func (s *ChampionStrategy) logChampionSwitch(event championSwitchEvent) {
 	if event.oldTag == event.newTag {
 		return
 	}
-	log := errors.LogWarning
-	if event.oldTag == "" {
-		// 启动、规则重载或全死恢复后的首次选择不是故障切换。
-		log = errors.LogInfo
-	}
-	log(s.ctx, "champion switched",
+	errors.LogWarning(s.ctx, "champion switched",
 		" balancer=", championTagForLog(s.BalancerTag),
 		" reason=", event.reason,
 		" old_tag=", championTagForLog(event.oldTag),
@@ -293,7 +288,7 @@ func (s *ChampionStrategy) pickObserved(tags []string) string {
 
 	if endedCause != "" {
 		// 回退期间 lastTag 是最后一次轮询结果；新擂主可能与它相同而不产生切换日志，因此在此一并输出。
-		errors.LogInfo(s.ctx, "champion fallback ended",
+		errors.LogWarning(s.ctx, "champion fallback ended",
 			" balancer=", championTagForLog(s.BalancerTag),
 			" cause=", endedCause,
 			" champion=", championTagForLog(decision.selectedTag))
