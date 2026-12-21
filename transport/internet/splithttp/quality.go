@@ -2,6 +2,7 @@ package splithttp
 
 import (
 	"context"
+	gotls "crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -140,7 +141,24 @@ func dialStreamWithQuality(ctx context.Context, reporter extension.OutboundQuali
 		ID:   id,
 		Kind: extension.TransportQualityHandshake,
 	})
-	return &streamQualityConn{Conn: conn, reporter: reporter, id: id}, nil
+	wrapped := &streamQualityConn{Conn: conn, reporter: reporter, id: id}
+	if stater, ok := conn.(tlsConnectionStater); ok {
+		return &tlsStreamQualityConn{streamQualityConn: wrapped, stater: stater}, nil
+	}
+	return wrapped, nil
+}
+
+type tlsConnectionStater interface {
+	ConnectionState() gotls.ConnectionState
+}
+
+type tlsStreamQualityConn struct {
+	*streamQualityConn
+	stater tlsConnectionStater
+}
+
+func (c *tlsStreamQualityConn) ConnectionState() gotls.ConnectionState {
+	return c.stater.ConnectionState()
 }
 
 type streamQualityConn struct {

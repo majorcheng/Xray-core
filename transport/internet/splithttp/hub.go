@@ -5,7 +5,6 @@ import (
 	"context"
 	gotls "crypto/tls"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -491,12 +490,9 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
 	})
 	hasTCP := isUnix || !h3ALPN || len(tcpALPN) > 0
 
-	var http2Config *http.HTTP2Config
-	if len(l.config.H2Params) > 0 {
-		http2Config = new(http.HTTP2Config)
-		if err := json.Unmarshal(l.config.H2Params, http2Config); err != nil {
-			return nil, errors.New("failed to parse HTTP2Config").Base(err)
-		}
+	http2Config, err := l.config.parseH2Params()
+	if err != nil {
+		return nil, err
 	}
 
 	if hasTCP {
@@ -518,7 +514,7 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
 	}
 
 	if l.listener != nil {
-		l.serveHTTP(ctx, handler, http2Config)
+		l.serveHTTP(ctx, handler, http2Config, port, streamSettings.SocketSettings)
 	}
 	return l, nil
 }

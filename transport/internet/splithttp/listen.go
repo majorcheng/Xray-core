@@ -45,6 +45,7 @@ func (l *Listener) listenTCP(ctx context.Context, address net.Address, port net.
 	if config := reality.ConfigFromStreamSettings(streamSettings); config != nil {
 		l.listener = goreality.NewListener(l.listener, config.GetREALITYConfig())
 	}
+	l.listener = internet.NewOnceCloseListener(l.listener)
 	return nil
 }
 
@@ -102,7 +103,7 @@ func (l *Listener) listenQUIC(ctx context.Context, address net.Address, port net
 }
 
 // serveHTTP starts serving HTTP/1.1, h2 and h2c on the TCP listener.
-func (l *Listener) serveHTTP(ctx context.Context, handler http.Handler, http2Config *http.HTTP2Config) {
+func (l *Listener) serveHTTP(ctx context.Context, handler http.Handler, http2Config *http.HTTP2Config, port net.Port, sockopt *internet.SocketConfig) {
 	// server can handle both plaintext HTTP/1.1 and h2c
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
@@ -113,6 +114,11 @@ func (l *Listener) serveHTTP(ctx context.Context, handler http.Handler, http2Con
 		MaxHeaderBytes:    l.config.GetNormalizedServerMaxHeaderBytes(),
 		Protocols:         protocols,
 		HTTP2:             http2Config,
+	}
+	if port != 0 && sockopt != nil && sockopt.ReceiveOriginalDestAddress {
+		l.server.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
+			return internet.CaptureOriginalDestination(ctx, conn, sockopt)
+		}
 	}
 	go func() {
 		if err := l.server.Serve(l.listener); err != nil {

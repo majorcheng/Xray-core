@@ -18,8 +18,10 @@ import (
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/signal/done"
+	testtcp "github.com/xtls/xray-core/testing/servers/tcp"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask/noise"
+	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
@@ -101,12 +103,12 @@ func testQUICQualityH3Lifecycle(t *testing.T, masks []*serial.TypedMessage) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if (settings.FinalMask.HasMasks()) != (len(masks) != 0) {
+	if settings.FinalMask.HasMasks() != (len(masks) != 0) {
 		t.Fatal("FinalMask initialization does not match configured masks")
 	}
 	settings.OutboundQuality = events
 	dest := v2net.UDPDestination(v2net.LocalHostIP, v2net.Port(listener.Addr().(*net.UDPAddr).Port))
-	client := createHTTPClient(context.Background(), dest, settings).(*DefaultDialerClient)
+	client := createHTTPClient(context.Background(), dest, settings, nil).(*DefaultDialerClient)
 	t.Cleanup(func() { client.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -266,4 +268,131 @@ func TestWaitReadCloserFailPropagatesRealError(t *testing.T) {
 	if !errors.Is(err, sentinel) {
 		t.Fatalf("expected real error %v, got %v", sentinel, err)
 	}
+}
+
+func runStreamQualityALPNRoundTrip(t *testing.T, serverALPN []string, fingerprint string) {
+	t.Helper()
+	certificate, hash := cert.MustGenerate(nil, cert.CommonName("localhost"))
+	port := testtcp.PickPort()
+	serverCert := tls.ParseCertificate(certificate)
+	serverCert.OneTimeLoading = true
+	serverSettings := &internet.MemoryStreamConfig{
+		ProtocolName:     "splithttp",
+		ProtocolSettings: &Config{Path: "/alpn"},
+		SecurityType:     "tls",
+		SecuritySettings: &tls.Config{
+			Certificate:  []*tls.Certificate{serverCert},
+			NextProtocol: serverALPN,
+		},
+	}
+	ln, err := ListenXH(t.Context(), v2net.LocalHostIP, port, serverSettings, func(_ context.Context, c stat.Connection) {
+		go func() {
+			defer c.Close()
+			var b [64]byte
+			_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+			n, err := c.Read(b[:])
+			if err != nil {
+				return
+			}
+			_, _ = c.Write(b[:n])
+		}()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	events := make(quicQualityEvents, 64)
+	clientSettings := &internet.MemoryStreamConfig{
+		ProtocolName:     "splithttp",
+		ProtocolSettings: &Config{Path: "/alpn"},
+		SecurityType:     "tls",
+		SecuritySettings: &tls.Config{
+			ServerName:           "localhost",
+			PinnedPeerCertSha256: [][]byte{hash[:]},
+			Fingerprint:          fingerprint,
+		},
+		OutboundQuality: events,
+	}
+	d, err := NewDialer(t.Context(), clientSettings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := v2net.TCPDestination(v2net.DomainAddress("localhost"), port)
+	roundTrip := func(ctx context.Context, msg string) {
+		conn, err := d.Dial(ctx, dest)
+		if err != nil {
+			t.Fatalf("dial %q failed: %v", msg, err)
+		}
+		if _, err := conn.Write([]byte(msg)); err != nil {
+			_ = conn.Close()
+			t.Fatalf("write %q failed: %v", msg, err)
+		}
+		buf := make([]byte, len(msg))
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			_ = conn.Close()
+			t.Fatalf("read %q failed: %v", msg, err)
+		}
+		if string(buf) != msg {
+			_ = conn.Close()
+			t.Fatalf("echo=%q want %q", string(buf), msg)
+		}
+		_ = conn.Close()
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	roundTrip(ctx, "regular-alpn")
+	roundTrip(extension.FreshQualityProbe(ctx), "fresh-probe")
+	_ = d.(*dialer).Close()
+
+	assertStreamQualityLifecycle(t, ctx, events)
+}
+
+func assertStreamQualityLifecycle(t *testing.T, ctx context.Context, events <-chan extension.TransportQualityEvent) {
+	t.Helper()
+	type state struct{ started, handshake, closed bool }
+	seen := make(map[uint64]*state)
+	for {
+		select {
+		case e := <-events:
+			st := seen[e.ID]
+			if st == nil {
+				st = &state{}
+				seen[e.ID] = st
+			}
+			switch e.Kind {
+			case extension.TransportQualityStarted:
+				if !e.SkipConnectLatency {
+					t.Fatalf("expected SkipConnectLatency for stream conn: %+v", e)
+				}
+				st.started = true
+			case extension.TransportQualityHandshake:
+				st.handshake = true
+			case extension.TransportQualityClosed:
+				if e.Failed {
+					t.Fatalf("unexpected failed close event: %+v", e)
+				}
+				st.closed = true
+				if st.started && st.handshake {
+					return
+				}
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for ALPN stream quality lifecycle: seen=%+v", seen)
+		}
+	}
+}
+
+func TestStreamQualityConnALPNNegotiation(t *testing.T) {
+	t.Run("h2/stdlib", func(t *testing.T) {
+		runStreamQualityALPNRoundTrip(t, []string{"h2", "http/1.1"}, "")
+	})
+	t.Run("h2/chrome", func(t *testing.T) {
+		runStreamQualityALPNRoundTrip(t, []string{"h2", "http/1.1"}, "chrome")
+	})
+	t.Run("http11/stdlib", func(t *testing.T) {
+		runStreamQualityALPNRoundTrip(t, []string{"http/1.1"}, "")
+	})
 }

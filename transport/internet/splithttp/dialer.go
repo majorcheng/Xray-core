@@ -20,6 +20,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/http2"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/signal/done"
@@ -30,7 +31,6 @@ import (
 	"github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
-	"golang.org/x/net/http2"
 )
 
 type dialerConf struct {
@@ -72,12 +72,26 @@ func (d *dialer) Close() error {
 
 func (d *dialer) getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (DialerClient, *XmuxClient, error) {
 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
+	transportConfig := streamSettings.ProtocolSettings.(*Config)
 
 	if browser_dialer.HasBrowserDialer() && realityConfig == nil {
-		return &BrowserDialerClient{transportConfig: streamSettings.ProtocolSettings.(*Config)}, nil, nil
+		return &BrowserDialerClient{transportConfig: transportConfig}, nil, nil
 	}
+
+	parseH2Config := func() (*http.HTTP2Config, error) {
+		version := decideHTTPVersion(tls.ConfigFromStreamSettings(streamSettings), realityConfig)
+		if version == "2" || version == "auto" {
+			return transportConfig.parseH2Params()
+		}
+		return nil, nil
+	}
+
 	if extension.IsFreshQualityProbe(ctx) {
-		return createHTTPClient(ctx, dest, streamSettings), nil, nil
+		h2Config, err := parseH2Config()
+		if err != nil {
+			return nil, nil, err
+		}
+		return createHTTPClient(ctx, dest, streamSettings, h2Config), nil, nil
 	}
 
 	d.mu.Lock()
@@ -93,14 +107,18 @@ func (d *dialer) getHTTPClient(ctx context.Context, dest net.Destination, stream
 	key := dialerConf{dest, streamSettings}
 	xmuxManager, found := d.xmux[key]
 	if !found {
-		transportConfig := streamSettings.ProtocolSettings.(*Config)
 		var xmuxConfig XmuxConfig
 		if transportConfig.Xmux != nil {
 			xmuxConfig = *transportConfig.Xmux
 		}
 
+		h2Config, err := parseH2Config()
+		if err != nil {
+			return nil, nil, err
+		}
+
 		xmuxManager = NewXmuxManager(xmuxConfig, func() XmuxConn {
-			return createHTTPClient(d.ctx, dest, streamSettings)
+			return createHTTPClient(d.ctx, dest, streamSettings, h2Config)
 		})
 		d.xmux[key] = xmuxManager
 	}
@@ -116,19 +134,21 @@ func decideHTTPVersion(tlsConfig *tls.Config, realityConfig *reality.Config) str
 	if tlsConfig == nil {
 		return "1.1"
 	}
-	if len(tlsConfig.NextProtocol) != 1 {
-		return "2"
+	if len(tlsConfig.NextProtocol) == 1 {
+		switch tlsConfig.NextProtocol[0] {
+		case "h3":
+			return "3"
+		case "http/1.1":
+			if tls.GetFingerprint(tlsConfig.Fingerprint) == nil { // uTLS may offer h2 even when only HTTP/1.1 is configured.
+				return "1.1"
+			}
+		}
 	}
-	if tlsConfig.NextProtocol[0] == "http/1.1" {
-		return "1.1"
-	}
-	if tlsConfig.NextProtocol[0] == "h3" {
-		return "3"
-	}
-	return "2"
+
+	return "auto"
 }
 
-func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) DialerClient {
+func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig, h2Config *http.HTTP2Config) DialerClient {
 	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
 
@@ -155,7 +175,9 @@ func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSet
 			if realityConfig != nil {
 				conn, err = reality.UClient(rawConn, realityConfig, ctxDial, dest)
 				if err != nil {
-					_ = rawConn.Close()
+					if err.Error() != "REALITY: processed invalid connection" {
+						_ = rawConn.Close()
+					}
 					return nil, err
 				}
 				return conn, nil
@@ -166,8 +188,10 @@ func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSet
 				} else {
 					conn = tls.Client(rawConn, gotlsConfig)
 				}
-				if err := conn.(tls.Interface).HandshakeContext(ctxDial); err != nil {
-					_ = rawConn.Close()
+				handshakeCtx, cancel := context.WithTimeout(ctxDial, 10*time.Second)
+				defer cancel()
+				if err := conn.(tls.Interface).HandshakeContext(handshakeCtx); err != nil {
+					_ = conn.Close()
 					return nil, err
 				}
 			}
@@ -180,9 +204,31 @@ func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSet
 		keepAlivePeriod = time.Duration(streamSettings.ProtocolSettings.(*Config).Xmux.HKeepAlivePeriod) * time.Second
 	}
 
+	clientCtx, cancel := context.WithCancel(parentCtx)
+	client := &DefaultDialerClient{
+		ctx:             clientCtx,
+		cancel:          cancel,
+		transportConfig: transportConfig,
+		uploadRawPool:   &sync.Pool{},
+	}
+
+	httpConfig := http2.ClientConfig{
+		Dial:            dialContext,
+		HTTP2:           h2Config,
+		IdleConnTimeout: net.ConnIdleTimeout,
+		ReadIdleTimeout: max(keepAlivePeriod, 0),
+		// Keep-alives break chunked downloads with our custom dialer.
+		DisableHTTP1KeepAlives: true,
+	}
+
+	if keepAlivePeriod == 0 {
+		httpConfig.ReadIdleTimeout = net.ChromeH2KeepAlivePeriod
+	}
+
 	var transport http.RoundTripper
 
-	if httpVersion == "3" {
+	switch httpVersion {
+	case "3":
 		quicParams := streamSettings.QuicParams
 		if quicParams == nil {
 			quicParams = &internet.QuicParams{
@@ -264,48 +310,19 @@ func createHTTPClient(parentCtx context.Context, dest net.Destination, streamSet
 				return conn, nil
 			},
 		}
-	} else if httpVersion == "2" {
-		if keepAlivePeriod == 0 {
-			keepAlivePeriod = net.ChromeH2KeepAlivePeriod
+	case "2":
+		transport = httpConfig.NewHTTP2Transport()
+	case "auto":
+		transport = &http2.ALPNTransport{
+			ClientConfig:     httpConfig,
+			OnProtocolChange: func() { client.closed.Store(true) },
 		}
-		if keepAlivePeriod < 0 {
-			keepAlivePeriod = 0
-		}
-		transport = &http2.Transport{
-			DialTLSContext: func(ctxInner context.Context, network string, addr string, cfg *gotls.Config) (net.Conn, error) {
-				return dialContext(ctxInner)
-			},
-			IdleConnTimeout: net.ConnIdleTimeout,
-			ReadIdleTimeout: keepAlivePeriod,
-		}
-	} else {
-		httpDialContext := func(ctxInner context.Context, network string, addr string) (net.Conn, error) {
-			return dialContext(ctxInner)
-		}
-
-		transport = &http.Transport{
-			DialTLSContext:  httpDialContext,
-			DialContext:     httpDialContext,
-			IdleConnTimeout: net.ConnIdleTimeout,
-			// chunked transfer download with KeepAlives is buggy with
-			// http.Client and our custom dial context.
-			DisableKeepAlives: true,
-		}
+	default:
+		transport = httpConfig.NewHTTP1Transport()
+		client.dialUploadConn = dialContext
 	}
 
-	clientCtx, cancel := context.WithCancel(parentCtx)
-	client := &DefaultDialerClient{
-		ctx:             clientCtx,
-		cancel:          cancel,
-		transportConfig: transportConfig,
-		client: &http.Client{
-			Transport: transport,
-		},
-		httpVersion:    httpVersion,
-		uploadRawPool:  &sync.Pool{},
-		dialUploadConn: dialContext,
-	}
-
+	client.client = &http.Client{Transport: transport}
 	return client
 }
 
