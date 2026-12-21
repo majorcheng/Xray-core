@@ -1,5 +1,47 @@
 # 任务清单
 
+## 2026-12-21 跟进上游 `900fb489`
+
+- 目标：配置只读 `upstream` 远端并将官方 `XTLS/Xray-core` `main` 同步到 `900fb489636b89cb83a7f95c2793b08757f2b0bb`（相对共同基线 `88227214` 新增 7 个提交），保留本地 Champion、Observatory 主动探测与被动传输质量采集、XHTTP 双栈单入站、REALITY ML-DSA 公钥缓存、TLS `allowInsecure`、SplitHTTP XMux 默认、公网明文出站与本地健康检查 HTTP 204 语义。
+- 基线：本地 `main` 与 `origin/main` 均为 `0ad21630`；共同基线 `88227214`；上游新增 7 个提交、44 个文件（+9244/-167）。
+- 上游范围：uTLS 与 REALITY 禁用 `DynamicRecordSizing`、施加 Chrome 30s 握手超时并无条件抑制 uTLS `close_notify`（#7661）；新增 `common/http2` 客户端库并为 XHTTP/2 客户端支持 `h2Params` 与 `ALPNTransport` 动态协议协商（#7613）；TUN inbound 新增可选 `SetFlowAdmission` 回调（#7528）；VLESS Encryption 客户端 0-RTT 票据过期改用墙钟时间（#7692）；XDNS finalmask 实现 `SetReadDeadline` 以解除 QUIC 关闭阻塞（#7665）；UDP inboundWorker 将 `udpSessionPipeBufferSize` 升至 64 KiB（#7676）；Shadowsocks AEAD 编码 UDP 包前校验缓冲区长度以防 panic（#7600）。
+- 兼容性与部署影响：无外部配置契约破坏。
+- 隔离目录：`/tmp/xray-core-upstream-sync-20261221-900fb489`（detached worktree，合入后已移除）。
+- 冲突预判：`git merge-tree --write-tree` 预测 2 处文本冲突：`transport/internet/splithttp/dialer.go`、`transport/internet/splithttp/hub.go`；实际一致。
+
+### 合流与兼容处理
+
+- 合并提交：`21e2f31b`，父提交为本地 `0ad21630` 与官方 `900fb489`。
+- `transport/internet/splithttp/quality.go`：新增 `tlsStreamQualityConn`，当底层连接实现 `ConnectionState() crypto/tls.ConnectionState` 时透传 TLS 状态，避免 `common/http2.ALPNTransport` 对流质量包装连接断言失败并导致 TLS XHTTP 出站拨号报错；明文 TCP 与 `*reality.UConn` 维持原 `*streamQualityConn` 类型特征不变。
+- `transport/internet/splithttp/dialer.go`：接纳上游 `common/http2`、`ALPNTransport`、`decideHTTPVersion` 返回 `"auto"` 与 TLS 10s 握手超时；提取 `parseH2Config` 供 `IsFreshQualityProbe` 与常规 XMux 共享，确保主动探测与常规连接使用同一份 `h2Params`；保留 `dialStreamWithQuality`、`beginQUICQuality`、`DownloadSettings` 非空校验与 `WaitReadCloser.Fail` 透传；对 `reality.UClient` 失败时仅在非 `"REALITY: processed invalid connection"` 错误关闭底层连接，保护后台爬虫连接。
+- `transport/internet/splithttp/hub.go` 与 `listen.go`：保留双栈 `ListenXH` 结构并改为调用上游 `l.config.parseH2Params()`；在 `listen.go` 补齐上轮 `#7582` 拆分遗漏的 `internet.NewOnceCloseListener(l.listener)` 与 `ReceiveOriginalDestAddress` 下的 `internet.CaptureOriginalDestination`。
+- `transport/internet/splithttp/quality_test.go`：适配 `createHTTPClient` 四参数签名，并新增不按 `arm64` 跳过的 `TestStreamQualityConnALPNNegotiation`（覆盖 `h2/stdlib`、`h2/chrome`、`http11/stdlib` 的常规拨号与 `FreshQualityProbe` 往返及生命周期事件）。
+- 自动合并：`transport/internet/reality/reality.go` 同时保留本地 ML-DSA 公钥缓存、`getPathLocked` 空映射保护、`randRange` 与上游 `DynamicRecordSizingDisabled`/30s 握手超时；`transport/internet/splithttp/client.go` 同时保留 `WaitReadCloser.Fail` 与上游 `ALPNTransport.HTTP1Dialer`。
+- 相对新基线 `900fb489` 的本地补丁集为 117 个文件（+13033/-508）。
+
+### 验证记录
+
+环境：macOS darwin/arm64、Go 1.27.5；使用 `-count=1`。
+
+- `go build ./...` 与 `go test -run '^$' ./...`（全部测试包编译）通过。
+- 格式与空白：`gofmt`、`go run ./infra/vformat/main.go -mode check -pwd ./`、`git diff --check` 通过。
+- 上游受影响包：`./app/dns -run 'TestDoH'`、`./app/geodata ./app/proxyman/inbound ./proxy/shadowsocks ./proxy/tun ./proxy/vless/encryption/... ./transport/internet/finalmask/xdns ./transport/internet/grpc/... ./transport/internet/reality`、`./transport/internet/tls -skip '^TestECH'` 通过；`./transport/internet/splithttp -race -skip '^Test_Dial_DownloadSettingsWithoutAddress$'`（含新增 `TestStreamQualityConnALPNNegotiation` 3 个子用例与 `TestQUICQuality*`）通过。
+- 本地定制包 `-race`：`./common/session ./common/log ./proxy/http ./proxy/freedom ./proxy/vless/... ./app/dispatcher ./app/observatory/... ./app/metrics ./main ./app/router/command`、`./app/proxyman/outbound -skip '^TestTagsCache$'`、`./app/router` Champion/Reload/ObservatoryOverlay/策略聚焦用例通过。
+- 场景测试：`./testing/scenarios -run 'Test(SplitHTTP|XHTTP|Vless|ReverseProxy|HTTP|Blackhole|Freedom)'` 通过。
+- `go vet`：检查 `./transport/internet/splithttp ./transport/internet/reality ./transport/internet/tls ./proxy/shadowsocks ./proxy/tun ./proxy/vless/encryption/... ./transport/internet/finalmask/xdns ./common/http2/...`，仅存在上游既有的 `transport/internet/splithttp` `XmuxConfig` copylocks 告警，无本次新增告警。
+
+### 已确认的验证限制
+
+- 本机未安装 `protoc`，未运行 `infra/vprotogen -mode check`；已核对 `git diff HEAD -- '*.proto' '*.pb.go'` 为空，本轮无 proto 或生成文件变更。
+- `transport/internet/splithttp` 的 `Test_Dial_DownloadSettingsWithoutAddress` 为基线既有失败用例，本轮跳过；`splithttp_test.go` 既有 TLS 测试在 `arm64` 下跳过，已由不跳过 `arm64` 的 `TestStreamQualityConnALPNNegotiation` 覆盖 TLS ALPN 协商与质量包装路径。
+- 本机无 `resources/geoip.dat` 与 `resources/geosite.dat`，未运行依赖该资产的用例，也未运行 Linux/Windows 交叉编译、真实 TUN 设备或远端生产部署验证。
+
+- [x] 配置只读 `upstream` 远端并核对分叉与冲突
+- [x] 隔离 worktree 合流 `900fb489` 并完成 `splithttp` 冲突与功能适配
+- [x] 完成构建、格式、上游/本地包 `-race`、场景与 `go vet` 验证
+- [x] 合流提交并快进本地主工作树 `main`
+- [ ] 推送 `origin/main`（等待用户确认后执行）
+
 ## 2026-12-09 跟进上游 `61fc41d2`
 
 - 目标：将官方 `XTLS/Xray-core` `main` 同步到 `61fc41d27e4ec44d742e16100791be4884024f11`（`v26.11.9` 之后 8 个提交），保留本地 Champion、observatory 质量反馈、relay 反馈边界、reload、HTTP CONNECT 复用、TLS `allowInsecure`、SplitHTTP XMux 默认、公网明文出站、VLESS reverse 用户 forward 能力与本地健康检查 HTTP 204 语义。
