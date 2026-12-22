@@ -140,13 +140,10 @@ func RecordAccessMessageFromContext(ctx context.Context) bool {
 
 func RecordAccessMessageFromContextWithEgress(ctx context.Context, addr stdnet.Addr) bool {
 	accessMessage := AccessMessageFromContext(ctx)
-	if accessMessage == nil {
+	if accessMessage == nil || !accessMessage.MarkLogged() {
 		return false
 	}
 	accessMessage.SetEgressFromAddr(addr)
-	if !accessMessage.MarkLogged() {
-		return false
-	}
 	Record(accessMessage)
 	return true
 }

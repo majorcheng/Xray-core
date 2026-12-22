@@ -1,8 +1,10 @@
 package log
 
 import (
+	"context"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -72,5 +74,40 @@ func TestAccessMessageMarkLoggedOnlyOnce(t *testing.T) {
 	}
 	if msg.MarkLogged() {
 		t.Fatal("expected second mark to be ignored")
+	}
+}
+
+func TestRecordAccessMessageFromContextWithEgressDoesNotMutateAfterLogged(t *testing.T) {
+	msg := &AccessMessage{
+		From:   "127.0.0.1:1234",
+		To:     "example.com:443",
+		Status: AccessAccepted,
+	}
+	ctx := ContextWithAccessMessage(context.Background(), msg)
+
+	if !RecordAccessMessageFromContextWithEgress(ctx, &net.TCPAddr{IP: net.ParseIP("1.1.1.1"), Port: 443}) {
+		t.Fatal("expected first record with egress to succeed")
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			_ = msg.String()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			if RecordAccessMessageFromContextWithEgress(ctx, &net.TCPAddr{IP: net.ParseIP("2001:db8::1"), Port: 443}) {
+				t.Error("expected repeated record with egress to be ignored")
+			}
+		}
+	}()
+	wg.Wait()
+
+	if msg.Egress != "v4" {
+		t.Fatalf("expected egress to remain v4 after logging, got %q", msg.Egress)
 	}
 }
