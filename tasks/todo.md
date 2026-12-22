@@ -1,5 +1,43 @@
 # 任务清单
 
+## 2026-12-22 跟进上游 `cb0b20ee` / `v26.12.22`
+
+- 目标：将官方 `XTLS/Xray-core` `main` 同步到 `cb0b20ee851d7fd68a903756b0c6ae3cd6486349`（精确标签 `v26.12.22`，相对共同基线 `9729c7bb` 新增 3 个提交），保留本仓全部定制能力。
+- 基线：本地 `main` 与 `origin/main` 均为 `fe4ad6a7`；共同基线 `9729c7bb`；上游新增 3 个提交、15 个文件（+2113/-53）。
+- 上游范围：XTLS Vision 在 `VisionWriter` 中以 `tlsRecordEnd` 跨多次写入跟踪内部 TLS 记录边界并替代 `IsCompleteRecord`（`3f47266d` / `#7452`）；新增客户端 UDP TURN finalmask（JSON `"type": "turn"`，`d936ae39` / `#7532`），`go.mod`/`go.sum` 新增精确版本依赖 `github.com/pion/turn/v4 v4.1.4` 与间接依赖 `github.com/pion/randutil v0.1.0`；版本提交 `v26.12.22`（`cb0b20ee`）将 `common/version/version.go` 从 `26.11.9` 更新至 `26.12.22`。
+- 兼容性与部署影响：无既有配置契约破坏；本仓无其他文件引用 `IsCompleteRecord`，`VisionWriter` 改动与 `app/proxyman/outbound/relay_state.go` 的 `relayAwareWriter` 正交。
+- 隔离目录：`/tmp/xray-core-upstream-sync-20261222-cb0b20ee`（detached worktree，合入后已移除）。
+- 冲突预判：`git merge-tree --write-tree` 预测 0 处冲突；实际一致。
+
+### 合流与兼容处理
+
+- 合并提交：`ef5f043e`，父提交为本地 `fe4ad6a7` 与官方 `cb0b20ee`（`v26.12.22`），零文本冲突自动合入全部 15 个文件，与本仓 117 个定制文件无文件交集。
+- 依赖更新：已按上游清单拉取 `github.com/pion/turn/v4@v4.1.4` 与 `github.com/pion/randutil@v0.1.0`，核对 `go.mod`/`go.sum` 无额外未暂存改动。
+- 生成文件核对：`git diff --cached --name-only -- '*.proto' '*.pb.go'` 仅包含上游新增的 `transport/internet/finalmask/turn/config.proto` 与 `transport/internet/finalmask/turn/config.pb.go`，且 `git diff cb0b20ee -- transport/internet/finalmask/turn/` 为空。
+- 相对新基线 `cb0b20ee` 的本地补丁集（更新本记录前）为 117 个文件（+13191/-508）。
+
+### 验证记录
+
+环境：macOS darwin/arm64、Go 1.27.5；使用 `-count=1`。
+
+- 构建与格式：`go build ./...`、`go test -run '^$' ./...`、`go run ./infra/vformat/main.go -mode check -pwd ./`、`git diff --cached --check` 全部通过。
+- 版本号核验：`go run ./main version` 输出 `Xray 26.12.22 (Xray, Penetrates Everything.) Custom (go1.27.5 darwin/arm64)`，全仓无遗留 `26.11.9` 代码引用；本地已拉取官方 `v26.12.22` tag（指向 `cb0b20ee`），未改写其指向，`origin` 当前无任何 tag。
+- 上游受影响包 `-race` 与 `go vet`：`./proxy`（含 `TestVisionWriterSwitchesOnBackToBackRecords`、`TestTlsRecordEnd`）、`./proxy/vless/...`、`./transport/internet/finalmask/turn`（10 项单元测试）、`./infra/conf`、`./common/version` 的 `-race` 测试与 `go vet` 全部零告警通过。
+- 本仓核心定制包 `-race`：`./common/session ./common/log ./app/dispatcher ./app/observatory/... ./app/metrics ./main ./app/router/command ./proxy/http ./proxy/freedom ./proxy/masque/... ./transport/internet/masque/...`、`./app/proxyman/outbound -skip '^TestTagsCache$'`、`./app/router -run 'Test(Champion|Reload|ObservatoryOverlay|Balancer)'`、`./transport/internet/splithttp -skip '^Test_Dial_DownloadSettingsWithoutAddress$'` 全部通过。
+- 场景测试：`./testing/scenarios -run 'Test(Vless|SplitHTTP|XHTTP|ReverseProxy|HTTP|Blackhole|Freedom|Masque)'` 全部通过。
+
+### 已确认的验证限制
+
+- 本机未安装 `protoc`，未运行 `infra/vprotogen -mode check`；已核对 `transport/internet/finalmask/turn/config.proto` 与 `config.pb.go` 同上游 `cb0b20ee` 完全一致，本轮无本仓 `.proto`/`.pb.go` 变更。
+- `TestTagsCache`（`app/proxyman/outbound`）与 `Test_Dial_DownloadSettingsWithoutAddress`（`transport/internet/splithttp`）为基线既有跳过项。
+- 未运行依赖 `resources/geoip.dat`/`geosite.dat` 的测试、Linux/Windows 交叉编译、真实外部 TURN 服务器连通性验证或远端生产部署验证。
+
+- [x] 拉取远端并核对 `9729c7bb..cb0b20ee`（`v26.12.22`）增量与冲突预判
+- [x] 隔离 worktree 无冲突合流 `cb0b20ee` 并核对 `turn` 依赖与生成文件
+- [x] 完成构建、格式、`go vet`、上游/本仓 `-race` 与场景测试验证
+- [x] 合流提交并快进本地主工作树 `main`
+- [ ] 推送 `origin/main`（等待用户确认后执行）
+
 ## 2026-12-22 跟进上游 `9729c7bb`
 
 - 目标：将官方 `XTLS/Xray-core` `main` 同步到 `9729c7bba631fe55fb2a0ffe9db135d14de64f98`（相对共同基线 `f964526e` 新增 5 个提交），重点核验 `#7674`（`common/http2` Chromium 拟态）与本仓 `proxy/http/client.go`、`transport/internet/reality/reality.go`、`transport/internet/splithttp/dialer.go` 及 `tlsStreamQualityConn` 的兼容。
