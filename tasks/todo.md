@@ -1,5 +1,44 @@
 # 任务清单
 
+## 2026-12-22 跟进上游 `9729c7bb`
+
+- 目标：将官方 `XTLS/Xray-core` `main` 同步到 `9729c7bba631fe55fb2a0ffe9db135d14de64f98`（相对共同基线 `f964526e` 新增 5 个提交），重点核验 `#7674`（`common/http2` Chromium 拟态）与本仓 `proxy/http/client.go`、`transport/internet/reality/reality.go`、`transport/internet/splithttp/dialer.go` 及 `tlsStreamQualityConn` 的兼容。
+- 基线：本地 `main` 与 `origin/main` 均为 `51bb233e`；共同基线 `f964526e`；上游新增 5 个提交、29 个文件（+1245/-86）。
+- 上游范围：`common/http2` 新增 Chromium 拟态并默认启用到 XHTTP/2、HTTP 出站 h2、REALITY 爬虫、DoH DNS、geodata 下载、TLS ECH、XDNS DoH 与 XDRIVE（`0d9a2f51` / `#7674`）；Windows `ListenSystemUDP` 忽略 `WSAEMSGSIZE` 超大 UDP 报错误（`a9f182b3` / `#7721`）；`header-custom` finalmask 丢弃超长 UDP 包且读取不越界（`0e7cdd03` / `#7723`）；更新 Chrome/Firefox 双周版本推算并修复 Edge UA 空格（`d92b9efd` / `#7725`）；mKCP 跳过空数据分片防 panic（`9729c7bb` / `#7727`）。
+- 兼容性与部署影响：无外部配置契约或 `.proto` 变更；HTTP/2 出站、XHTTP/2 与 DoH 等默认切换为 Chromium 帧/窗口/header 行为，无需修改部署配置。
+- 隔离目录：`/tmp/xray-core-upstream-sync-20261222-9729c7bb`（detached worktree，合入后已移除）。
+- 冲突预判：`git merge-tree --write-tree` 预测 0 处冲突；实际一致。
+
+### 合流与兼容处理
+
+- 合并提交：`66ef6e7d`，父提交为本地 `51bb233e` 与官方 `9729c7bb`，无冲突自动合入全部 29 个文件。
+- `transport/internet/splithttp/dialer.go`：自动合入 `Browser: http2.Chromium` 到 `createHTTPClient` 的 `http2.ClientConfig`；本仓常规 XMux 与 `IsFreshQualityProbe` 共用该函数，两端同步启用 Chromium 拟态，且 `tlsStreamQualityConn` 透传 `ConnectionState()` 继续通过 `TestStreamQualityConnALPNNegotiation`。
+- `proxy/http/client.go`：自动切换至 `common/http2` 并为 h2 CONNECT 隧道启用 `Browser: http2.Chromium`、`DisableCompression: true`、`IdleConnTimeout: net.ConnIdleTimeout`；保留本仓 `httpConnectStatusError`、`MarkOutboundTargetOrCapabilityError` 与 `cachedH2` 复用逻辑。
+- `transport/internet/reality/reality.go`：自动切换 REALITY 爬虫到 `common/http2` 并启用 `Browser: http2.Chromium`；保留本仓 ML-DSA 公钥缓存、`getPathLocked` 空映射保护与 `randRange`。
+- 相对新基线 `9729c7bb` 的本地补丁集（更新本记录前）为 117 个文件（+13152/-508）。
+
+### 验证记录
+
+环境：macOS darwin/arm64、Go 1.27.5；使用 `-count=1`。
+
+- 构建与格式：`go build ./...`、`go test -run '^$' ./...`、`GOOS=windows GOARCH=amd64 go build ./transport/internet`、`go run ./infra/vformat/main.go -mode check -pwd ./`、`git diff --cached --check` 通过；核对无 `.proto` / `.pb.go` 变更。
+- 上游受影响包 `-race`：`./common/http2/...`、`./common/utils`、`./proxy/http`（含新增 `TestH2TunnelChromium` 与本仓 feedback 用例）、`./app/dns -run 'TestDoH'`、`./app/geodata`、`./transport/internet/finalmask/header/custom`、`./transport/internet/finalmask/xdns`、`./transport/internet/kcp`、`./transport/internet/reality`、`./transport/internet/tls -skip '^TestECHDial'`（含新增 `TestECHDNSQueryChromium`）、`./transport/internet/splithttp -skip '^Test_Dial_DownloadSettingsWithoutAddress$'`、`./transport/internet/xdrive -skip '^TestLive'` 全部通过。
+- 本仓核心定制包 `-race`：`./common/session ./common/log ./app/dispatcher ./app/observatory/... ./app/metrics ./main ./app/router/command ./proxy/freedom ./proxy/vless/... ./proxy/masque/... ./transport/internet/masque/... ./infra/conf`、`./app/proxyman/outbound -skip '^TestTagsCache$'`、`./app/router -run 'Test(Champion|Reload|ObservatoryOverlay|Balancer)'` 全部通过。
+- 场景测试：`./testing/scenarios -run 'Test(SplitHTTP|XHTTP|Vless|ReverseProxy|HTTP|Blackhole|Freedom|Masque|KCP|MKCP)'` 全部通过。
+- `go vet`：检查全部 13 个上游改动相关包，仅存在基线既有的 `transport/internet/splithttp` `XmuxConfig` copylocks 与 `transport/internet/finalmask_tcp_test.go:30` 非测试 goroutine `Fatal` 告警，无新增告警。
+
+### 已确认的验证限制
+
+- 本机未安装 `protoc`，未运行 `infra/vprotogen -mode check`（本轮无 proto 改动）。
+- `TestTagsCache`、`Test_Dial_DownloadSettingsWithoutAddress`、`TestECHDial*` 与 `TestLive*` 为基线既有或依赖公网的跳过项。
+- Windows UDP `WSAEMSGSIZE` 仅验证了 `GOOS=windows GOARCH=amd64 go build ./transport/internet` 编译，未在真实 Windows 宿主机运行；未运行依赖 `resources/geoip.dat`/`geosite.dat` 的测试、完整跨平台编译或远端部署。
+
+- [x] 拉取远端并核对 `f964526e..9729c7bb` 增量与冲突预判
+- [x] 隔离 worktree 合流 `9729c7bb` 并复核 `splithttp`/`proxy/http`/`reality` 自动合并语义
+- [x] 完成构建、Windows 编译检查、格式、上游/本仓 `-race`、场景与 `go vet` 验证
+- [x] 合流提交并快进本地主工作树 `main`
+- [ ] 推送 `origin/main`（等待用户确认后执行）
+
 ## 2026-12-22 跟进上游 `f964526e`
 
 - 目标：将官方 `XTLS/Xray-core` `main` 同步到 `f964526e75`（`f964526e`，相对共同基线 `900fb489` 新增 3 个提交），重点核验 MASQUE 出站重试提交 `#7705` 与本仓 Observatory、Champion、access log、BBR 及 XMux 定制逻辑的兼容，并保留本仓全部定制能力。
