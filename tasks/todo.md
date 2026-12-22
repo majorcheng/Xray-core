@@ -1,5 +1,48 @@
 # 任务清单
 
+## 2026-12-22 跟进上游 `f964526e`
+
+- 目标：将官方 `XTLS/Xray-core` `main` 同步到 `f964526e75`（`f964526e`，相对共同基线 `900fb489` 新增 3 个提交），重点核验 MASQUE 出站重试提交 `#7705` 与本仓 Observatory、Champion、access log、BBR 及 XMux 定制逻辑的兼容，并保留本仓全部定制能力。
+- 基线：本地 `main` 与 `origin/main` 均为 `c28dba05`；共同基线 `900fb489`；上游新增 3 个提交、5 个文件（+157/-8）。
+- 上游范围：TUN 入站丢弃发往组播与受限广播地址（`255.255.255.255`）的数据包（`0a6b25fb` / `#7618`）；MASQUE 出站 `Client.establish()` 使用 `retry.ExponentialBackoff(5, 100)` 重试瞬时拨号与握手错误并在上下文取消时停止（`765ab5aa` / `#7705`）；XDNS finalmask DoH 解析器随生命周期关闭底层 h2 连接并修复 `dialCtx` 变量遮蔽（`f964526e` / `#7717`）。
+- 兼容性与部署影响：无外部配置契约或 protobuf 变更；MASQUE（含 WARP over H2 443 端口）遇到偶发 `publicKey` 不匹配等瞬时握手错误时会在 `establish()` 内退避重试，降低客户端连接中断与 Observatory 误报下线概率。
+- 隔离目录：`/tmp/xray-core-upstream-sync-20261222-f964526e`（detached worktree，合入后已移除）。
+- 冲突预判：`git merge-tree --write-tree` 预测 0 处冲突；实际一致。
+
+### 合流与兼容处理
+
+- 合并提交：`631ca11c`，父提交为本地 `c28dba05` 与官方 `f964526e`，无冲突自动合入全部 5 个上游变更文件。
+- MASQUE `#7705` 兼容审查：
+  - `Client.establish()` 最多重试 5 次（退避 0/100/200/300/400 ms，受 `establishTimeout = 10s` 与 `c.ctx` 约束），取消时立刻退出；全部失败时仍写入 `c.lastErr` / `c.lastErrAt`（`retryInterval = 1s`）并优先复用 XMux 现有健康隧道。
+  - 与本仓 Observatory / Champion 兼容：TCP 拨号成功触发的 `OutboundSignalDialSuccess` 不清零失败 streak 也不拉活死节点；瞬时握手失败在 `establish()` 内部吸收，避免误报 `pre_relay_proxy_failure`；5 次全部失败时单次请求仍只上报一次失败信号。MASQUE 不上报被动传输质量，不触发 `IsFreshQualityProbe`。
+  - 与本仓 `transport/internet/hysteria/congestion/bbr` 的 `bytesInFlight` 修复、`transport/internet/splithttp/mux.go` 及 `transport/internet/tls` `allowInsecure` 均保持兼容。
+- 伴随修复提交：`4e870826`（`common/log/access.go`、`common/log/access_test.go`）：`RecordAccessMessageFromContextWithEgress` 改为先调用 `MarkLogged()` 抢占记录权再调用 `SetEgressFromAddr(addr)` 与 `Record(accessMessage)`，消除 MASQUE `#7705` 等拨号重试路径在 TCP 建连成功、TLS 握手失败并重试时与异步 `generalLogger.run()` 并发读写 `AccessMessage.Egress` 的数据竞争；补充 `-race` 回归测试 `TestRecordAccessMessageFromContextWithEgressDoesNotMutateAfterLogged`。
+- 相对新基线 `f964526e` 的本地补丁集（更新本记录前）为 117 个文件（+13109/-508）。
+
+### 验证记录
+
+环境：macOS darwin/arm64、Go 1.27.5；使用 `-count=1`。
+
+- `go build ./...` 与 `go test -run '^$' ./...`（全仓测试包编译）通过。
+- 格式与空白：`gofmt`、`go run ./infra/vformat/main.go -mode check -pwd ./`、`git diff --check` 通过；核对 `git diff HEAD -- '*.proto' '*.pb.go'` 为空。
+- 上游受影响包与 MASQUE `-race`：`./proxy/masque/...`（16 项，含 `#7705` 新增 `TestEstablishRetriesTransientDialErrors` 与 `TestEstablishStopsOnCancel`）、`./transport/internet/masque/...`（含 WARP H3/H2/校验用例）、`./proxy/tun`（含 `#7618` 新增 `TestNoSessionsForMulticastOrBroadcast`）、`./transport/internet/finalmask/xdns`、`./common/log`（含新增 `TestRecordAccessMessageFromContextWithEgressDoesNotMutateAfterLogged`）、`./transport/internet/hysteria/congestion/bbr` 全部通过。
+- 本仓核心定制包 `-race`：`./common/session ./app/dispatcher ./app/observatory/... ./app/metrics ./main ./app/router/command ./proxy/http ./proxy/freedom ./proxy/vless/... ./infra/conf`、`./app/proxyman/outbound -skip '^TestTagsCache$'`、`./app/router -run 'Test(Champion|Reload|ObservatoryOverlay|Balancer)'`、`./transport/internet/splithttp -skip '^Test_Dial_DownloadSettingsWithoutAddress$'` 全部通过。
+- 场景测试：`./testing/scenarios -race -run '(?i)masque'`（6 项：`TestMasque`、`TestMasqueHTTP2`、`TestMasqueServer`、`TestMasqueServerHTTP2`、`TestMasqueServerRejectsWrongPassword`、`TestMasqueServerClientToClient`）与 `./testing/scenarios -run 'Test(SplitHTTP|XHTTP|Vless|ReverseProxy|HTTP|Blackhole|Freedom)'` 全部通过。
+- `go vet`：检查 `./proxy/masque/... ./transport/internet/masque/... ./proxy/tun ./transport/internet/finalmask/xdns ./common/log`，仅存在上游基线既有的 `proxy/masque/client.go:102` `XmuxConfig` copylocks 告警，无本次新增告警。
+
+### 已确认的验证限制
+
+- 本机未安装 `protoc`，未运行 `infra/vprotogen -mode check`；已核对本轮无 `.proto` 或 `.pb.go` 变更。
+- `TestTagsCache`（`app/proxyman/outbound`）与 `Test_Dial_DownloadSettingsWithoutAddress`（`transport/internet/splithttp`）为基线既有跳过项。
+- 未运行依赖 `resources/geoip.dat` / `geosite.dat` 的用例，也未运行 Linux/Windows 交叉编译、真实 Cloudflare WARP 端点连通性或远端生产部署验证。
+
+- [x] 拉取远端并核对 `900fb489..f964526e` 增量与冲突预判
+- [x] 隔离 worktree 合流 `f964526e` 并审查 MASQUE `#7705` 与本仓交互
+- [x] 修复 `common/log/access.go` 拨号重试下的 `Egress` 并发竞态并补测
+- [x] 完成构建、格式、MASQUE/上游/本仓 `-race`、场景与 `go vet` 验证
+- [x] 合流提交并快进本地主工作树 `main`
+- [ ] 推送 `origin/main`（等待用户确认后执行）
+
 ## 2026-12-21 跟进上游 `900fb489`
 
 - 目标：配置只读 `upstream` 远端并将官方 `XTLS/Xray-core` `main` 同步到 `900fb489636b89cb83a7f95c2793b08757f2b0bb`（相对共同基线 `88227214` 新增 7 个提交），保留本地 Champion、Observatory 主动探测与被动传输质量采集、XHTTP 双栈单入站、REALITY ML-DSA 公钥缓存、TLS `allowInsecure`、SplitHTTP XMux 默认、公网明文出站与本地健康检查 HTTP 204 语义。
