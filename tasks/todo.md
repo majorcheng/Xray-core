@@ -1,5 +1,45 @@
 # 任务清单
 
+## 2026-12-28 跟进上游 `cfae0322`
+
+- 目标：将官方 `XTLS/Xray-core` `main` 同步到 `cfae0322b45a1b31e774499cd3acfdd1a45d5978`（相对共同基线 `cb0b20ee` / `v26.12.22` 新增 10 个提交），保留本仓 Champion、Observatory、XHTTP 流质量观测、HTTP/REALITY/reload 与 `-pidfile` 等全部定制能力。
+- 基线：本地 `main` 与 `origin/main` 均为 `478aa8dd`；共同基线 `cb0b20ee`；上游新增 10 个提交、70 个文件（+1646/-974）。
+- 上游范围：`common/http2` 新增 Firefox/Safari 拟态并按 TLS 指纹联动选择 H2 拟态、`User-Agent` 与保活周期（`9ace5d9c` / `#7733`）；修复 CLI 参数、`-dump`、`-confdir` 与 YAML 多文档等校验问题（`8b5f7c86` / `#7761`，`go.mod` 将已有的 `gopkg.in/yaml.v2 v2.4.0` 从 indirect 提为 direct）；修复默认本地 DNS 初始化（`12c8adde` / `#7752`）；HTTP 入站显式 URL scheme 仅允许 `http://`（`7041bd62` / `#7788`）；Socks 入站空 `settings.ip` UDP ASSOCIATE 防 panic（`c2a7926c` / `#7775`）；路由规则与 API 新增 `userLevel`，移除 `app/routing` 与 `app/router/session` 接口改用具体类型（`567dbc26` / `#7790`）；Hysteria 删用户同步关闭关联 QUIC 资源（`e57ca61c` / `#7797`）；`TimeoutWrapperReader` 透传 `Interrupt`/`Close`（`efb2a9d7` / `#7787`）；`OriginalDestination()` 忽略等于本地地址的结果并在 `dokodemo` 中仍提取 TLS SNI（`9ee9ed6e` / `#7783`）；XDRIVE S3 删会话失败时兜底清理空方向目录（`cfae0322` / `#7768`）。
+- 兼容性与部署影响：无新增外部依赖，无既有自用配置契约破坏。
+- 隔离目录：`/tmp/xray-core-upstream-sync-20261228-cfae0322`（detached worktree，合入后已移除）。
+- 冲突预判：`git merge-tree --write-tree` 预测 4 处文本冲突：`app/dispatcher/default.go`、`app/router/config.pb.go`、`infra/conf/router_test.go`、`main/run.go`；实际一致。
+
+### 合流与兼容处理
+
+- 合并提交：`a6fa2844`，父提交为本地 `478aa8dd` 与官方 `cfae0322`。
+- `app/dispatcher/default.go`：移除 `app/router/session` 导入，改用 `router.ContextFromSession(ctx)` 与 `route.InboundTag`/`route.OutboundTag`/`route.RuleTag`，保留本仓 `ruleTag`、`accessMessage` 延时记录与 `newOutboundDispatchContext`。
+- `infra/conf/router_test.go`：同时保留上游新增 `TestRouterConfigUserLevel` 与本仓 4 项 `TestRouterConfigChampionStrategy*` 测试。
+- `main/run.go`：接纳上游参数检查、内联 `-dump`、`readConfDir`/`getConfigFilePath` 改进并移除未用导入与 `dumpConfig`，保留本仓 `-pidfile`、`writePIDFile`、`removePIDFile`、`fileExists` 与 `dirExists`。
+- `app/router/config.pb.go`：使用 `go run ./infra/vprotogen -pwd ./` 重新生成，同时包含上游 `RoutingRule.user_level_list` 与本仓 `StrategyChampionConfig`；`app/router/command/command.pb.go` 与 `command_grpc.pb.go` 经 `vprotogen -mode check` 校验通过。
+- 自动合并核对：`transport/internet/splithttp/dialer.go`、`proxy/http/client.go`、`proxy/http/server.go`、`transport/internet/reality/reality.go`、`app/router/router.go`、`app/router/config.go`、`app/router/command/command.go` 均保留本仓全部定制逻辑并与上游改动共存。
+- 相对新基线 `cfae0322` 的本地补丁集（更新本记录前）为 117 个文件（+13230/-509）。
+
+### 验证记录
+
+环境：macOS darwin/arm64、Go 1.27.5；使用 `-count=1`。
+
+- 构建与格式：`go build ./...`、`go test -run '^$' ./...`、`go run ./infra/vformat/main.go -mode check -pwd ./`、`go run ./infra/vprotogen -mode check -pwd ./`、`git diff --cached --check` 全部通过。
+- 上游受影响包 `-race`：`./app/dispatcher ./app/router/command ./common/buf ./common/http2/... ./common/log ./common/net ./common/utils ./core ./infra/conf/... ./main/...`、`./app/dns -run 'Test(DoH|Local|Hosts|Fake|New)'`、`./proxy/dokodemo ./proxy/http ./proxy/hysteria/... ./proxy/socks ./proxy/tun ./transport/internet ./transport/internet/finalmask/xdns ./transport/internet/hysteria ./transport/internet/reality`、`./transport/internet/splithttp -skip '^Test_Dial_DownloadSettingsWithoutAddress$'`（含新增 `TestBrowserOfFingerprint` 与本仓 `TestStreamQualityConnALPNNegotiation`）、`./transport/internet/tls -skip '^TestECHDial'`、`./transport/internet/xdrive -skip '^TestLive'` 全部通过。
+- 路由与本仓核心定制包 `-race`：`./app/router`（含 `TestUserLevelMatcherRejectsOverflow`、`TestChampion*`、`TestReload*` 等）、`./common/session ./app/observatory/... ./app/metrics ./proxy/freedom ./proxy/vless/... ./proxy/masque/... ./transport/internet/masque/...`、`./app/proxyman/outbound -skip '^TestTagsCache$'` 全部通过。
+- 场景测试：`./testing/scenarios -run 'Test(SplitHTTP|XHTTP|Vless|ReverseProxy|HTTP|Blackhole|Freedom|Masque|Socks|Dokodemo|Hysteria)'` 全部通过。
+- `go vet`：检查上游涉及包与本仓相关包，仅存在基线既有告警（`app/router/command/command.go:128` context cancel 丢弃、`transport/internet/splithttp` `XmuxConfig` copylocks、`transport/internet/finalmask_tcp_test.go:30` 非测试 goroutine `Fatal`），无新增告警。
+
+### 已确认的验证限制
+
+- `TestTagsCache`、`Test_Dial_DownloadSettingsWithoutAddress`、`TestECHDial*` 与 `TestLive*` 为基线既有或依赖公网的跳过项。
+- 未运行依赖 `resources/geoip.dat`/`geosite.dat` 的测试、Linux/Windows 交叉编译或远端生产部署验证。
+
+- [x] 拉取远端并核对 `cb0b20ee..cfae0322` 增量与冲突预判
+- [x] 隔离 worktree 解决 4 处冲突并用 `vprotogen` 重新生成 `app/router/config.pb.go`
+- [x] 完成构建、格式、`vprotogen`、`go vet`、上游/本仓 `-race` 与场景测试验证
+- [x] 合流提交并快进本地主工作树 `main`
+- [ ] 推送 `origin/main`（等待用户确认后执行）
+
 ## 2026-12-22 跟进上游 `cb0b20ee` / `v26.12.22`
 
 - 目标：将官方 `XTLS/Xray-core` `main` 同步到 `cb0b20ee851d7fd68a903756b0c6ae3cd6486349`（精确标签 `v26.12.22`，相对共同基线 `9729c7bb` 新增 3 个提交），保留本仓全部定制能力。
