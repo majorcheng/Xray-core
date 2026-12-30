@@ -1,5 +1,46 @@
 # 任务清单
 
+## 2026-12-30 跟进上游 `dac0d69e`
+
+- 目标：将官方 `XTLS/Xray-core` `main` 同步到 `dac0d69edc436879022a4ac48f5bbde9d850d127`（相对共同基线 `cfae0322` 新增 5 个提交），保留本仓 Champion、Observatory、XHTTP 流质量观测、HTTP/REALITY/reload 与 `-pidfile` 等全部定制能力。
+- 基线：本地 `main` 与 `origin/main` 均为 `2f70f035`；共同基线 `cfae0322`；上游新增 5 个提交、71 个文件（+955/-2551）。
+- 上游范围：`common/http2` 修复空闲连接关闭残留与并发流槽位等待阻塞（`bc7ab831` / `#7821`）；`transport/internet/grpc` 客户端切至 `common/http2`、服务端切至 `net/http` 并移除 `grpc-go` 流编码、`transport/internet/grpc/encoding/stream*.{proto,pb.go}`、`transport/internet/tls/grpc.go` 与 `common/buf.NewExisted`，`common/http2` 新增 10 秒 `settingsTimeout`、阻塞上传取消即中断及共享拨号超时不重复重试（`632c549b` / `#7824`）；MASQUE H2 客户端切至 `common/http2` 使帧行为与 `User-Agent` 跟随 TLS 指纹，并忽略 `CONNECT` 2xx 响应的 `Content-Length` 与透传首次建连关闭错误（`06479763` / `#7818`）；修复 `TestIdleRelease` 与 `TestVMessGCMMux` 偶发失败（`c4e825e8` / `#7827`）；`common/session` 以单值 `ContextWithOutbound`/`OutboundFromContext` 替代 `Outbounds` 切片并移除 `Outbound.CanSpliceCopy`，`proxy.Outbound` 新增 `Name()`，`outbound.Handler` 新增 `NewDialContext`，`dialerProxy` 通过克隆 `Inbound` 禁用内层 splice，并简化 Vision/CopyRawConn 签名（`dac0d69e` / `#7830`）。
+- 兼容性与部署影响：无 `go.mod`/`go.sum` 依赖变更，无既有自用配置契约破坏。
+- 隔离目录：`/tmp/xray-core-upstream-sync-20261230-dac0d69e`（detached worktree，合入后已移除）。
+- 冲突预判：`git merge-tree --write-tree` 预测 1 处文本冲突（`testing/mocks/proxy.go`），同时识别出 5 个本仓/定制文件共 12 处旧 `OutboundsFromContext`/`ContextWithOutbounds` 语义适配；实际一致。
+
+### 合流与兼容处理
+
+- 合并提交：`ea2f8d20`，父提交为本地 `2f70f035` 与官方 `dac0d69e`。
+- `testing/mocks/proxy.go`：采用上游生成的 `ProxyOutbound.Name()` mock 实现与有序导入。
+- `common/session/outbound_signal.go`：`CurrentOutboundTag` 改用 `OutboundFromContext(ctx)`，与 `transport/internet/dialer.go::redirect` 的单值子 context 覆写保持一致，多跳 `dialerProxy` relay 隔离语义不变。
+- 本仓定制测试适配：`app/dispatcher/outbound_feedback_test.go`（6 处）、`app/proxyman/outbound/relay_state_test.go`（3 处）、`proxy/http/client_feedback_test.go`（1 处）及 `proxy/vless/multiplex/client_test.go` 的 `TestClientFreshQualityProbeBypassesMultiplex`（1 处）全部迁移至 `session.ContextWithOutbound`。
+- 自动合并核对：`app/dispatcher/default.go`、`app/proxyman/outbound/handler.go`、`common/session/context.go`、`common/session/session.go`、`proxy/freedom/freedom.go`、`proxy/freedom/freedom_test.go`、`proxy/http/client.go`、`proxy/vless/inbound/inbound.go`、`proxy/vless/multiplex/client.go`、`proxy/vless/outbound/outbound.go`、`transport/internet/dialer.go` 均保留本仓全部定制逻辑并与上游改动共存。
+- 相对新基线 `dac0d69e` 的本地补丁集（更新本记录前）为 116 个文件（+13269/-508）。
+
+### 验证记录
+
+环境：Linux linux/amd64、Go 1.27.5；使用 `-count=1`。
+
+- 构建、格式与生成文件：`go build ./...`、`go test -run '^$' ./...`、`go run ./infra/vformat/main.go -mode check -pwd ./`、`go run ./infra/vprotogen -mode check -pwd ./`、`git diff --cached --check` 及 `go.mod`/`go.sum` 一致性核对全部通过。
+- 上游受影响包 `-race`：`./common/http2/... ./common/buf ./common/session ./app/dispatcher ./app/proxyman/inbound`、`./app/proxyman/outbound -skip '^TestTagsCache$'`（含新增 `TestDialerProxySession` 与本仓 `TestOutboundQualityManagerLifecycle`/`TestRelayAware*`）、`./transport/internet/grpc/... ./transport/internet/masque/... ./transport/internet/finalmask/turn`、`./transport/internet -run 'TestPacketConnReadWrite'`、`./proxy ./proxy/dns ./proxy/dokodemo ./proxy/freedom ./proxy/http ./proxy/hysteria/... ./proxy/loopback ./proxy/masque/... ./proxy/shadowsocks ./proxy/shadowsocks_2022 ./proxy/socks ./proxy/trojan ./proxy/tun ./proxy/vless/... ./proxy/vmess/... ./proxy/wireguard` 全部通过。
+- 路由与本仓核心定制包 `-race`：`./app/router -skip '^(TestChinaSites|TestLocalOSRule)$'`（含 `TestChampion*`、`TestReloadRules*`、`TestObservatoryOverlay*` 等）、`./app/observatory/... ./app/metrics ./app/router/command ./common/log ./core ./main/... ./infra/conf/... ./transport/internet/reality`、`./transport/internet/splithttp -run 'Test(QUICQuality|StreamQuality|BrowserOfFingerprint)'` 全部通过；`./transport/internet/splithttp -skip '^Test_Dial_DownloadSettingsWithoutAddress$'` 非 `-race` 功能测试全部通过。
+- 场景测试：`./testing/scenarios -run '^(TestGRPC|TestGRPCMultiMode|TestMasque|TestDialerProxy$|TestVMessGCMMux$|TestVless$|TestVlessTls$|TestVlessXtlsVision$|TestVlessXtlsVisionReality$|TestReverseProxy$|TestHTTPConnectMethod$|TestHTTPOutboundServerFirst$|TestBlackhole$|TestDokodemoTCP$)'` 全部通过。
+- `go vet`：检查上游涉及包与本仓改动包，仅存在基线既有告警（`proxy/vmess/encoding/commands.go` 不可达代码、`proxy/masque/client.go` `XmuxConfig` copylocks），无新增告警。
+
+### 已确认的验证限制
+
+- `TestTagsCache` 与 `Test_Dial_DownloadSettingsWithoutAddress` 为基线既有跳过项；`app/router::TestChinaSites` 依赖本机未放置的 `resources/geosite.dat`。
+- `app/router::TestLocalOSRule` 在合流前基线 `2f70f035` 上即已复现失败（当前本仓 `app/router/config.go` 未接入 `LocalOs` 匹配，属早先合流遗留，非本次引入）。
+- `transport/internet/splithttp` 中使用动态 TLS 证书监听的测试（`Test_ListenXHAndDial_QUIC`、`Test_ListenXHAndDial_TLS`、`Test_ListenXHAndDial_H2UpH3Down`、`Test_UplinkHTTPMethodOptions/tls/packet-up`）在 Linux `-race` 下命中 `DEBUG.md` 已记录的 `transport/internet/tls/config.go:256` 证书 OCSP 刷新既有数据竞争，非 `-race` 功能测试均已通过。
+- 未运行依赖 `resources/geoip.dat`/`geosite.dat` 的测试、跨平台编译、根目录 `./xray` 重建或远端生产部署验证。
+
+- [x] 拉取远端并核对 `cfae0322..dac0d69e` 增量、冲突预判与 `#7830` 全仓符号核查
+- [x] 隔离 worktree 解决 `testing/mocks/proxy.go` 冲突并完成 5 个文件 12 处 `ContextWithOutbound` 适配
+- [x] 完成构建、格式、`vprotogen`、`go vet`、上游/本仓 `-race` 与场景测试验证
+- [x] 合流提交并快进本地主工作树 `main`
+- [ ] 推送 `origin/main`（等待用户确认后执行）
+
 ## 2026-12-28 跟进上游 `cfae0322`
 
 - 目标：将官方 `XTLS/Xray-core` `main` 同步到 `cfae0322b45a1b31e774499cd3acfdd1a45d5978`（相对共同基线 `cb0b20ee` / `v26.12.22` 新增 10 个提交），保留本仓 Champion、Observatory、XHTTP 流质量观测、HTTP/REALITY/reload 与 `-pidfile` 等全部定制能力。
