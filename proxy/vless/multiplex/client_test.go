@@ -29,9 +29,9 @@ func TestXDrivePoolLimits(t *testing.T) {
 }
 
 func TestClientUDP443Policy(t *testing.T) {
-	ctx := session.ContextWithOutbounds(t.Context(), []*session.Outbound{{
+	ctx := session.ContextWithOutbound(t.Context(), &session.Outbound{
 		Target: net.UDPDestination(net.LocalHostIP, 443),
-	}})
+	})
 	for _, policy := range []string{"reject", "skip"} {
 		t.Run(policy, func(t *testing.T) {
 			opened := false
@@ -51,9 +51,9 @@ func TestClientUDP443Policy(t *testing.T) {
 }
 
 func TestClientWithoutPoolLeavesUDP443ToOutbound(t *testing.T) {
-	ctx := session.ContextWithOutbounds(t.Context(), []*session.Outbound{{
+	ctx := session.ContextWithOutbound(t.Context(), &session.Outbound{
 		Target: net.UDPDestination(net.LocalHostIP, 443),
-	}})
+	})
 	client := NewClient(ctx, &vless.Multiplex{XudpProxyUDP443: "reject"}, "", nil)
 	if handled, err := client.Dispatch(ctx, &buf.Link{}); handled || err != nil {
 		t.Fatalf("Dispatch without a pool = (%t, %v), want fallback", handled, err)
@@ -66,7 +66,7 @@ func TestClientFreshQualityProbeBypassesMultiplex(t *testing.T) {
 		net.UDPDestination(net.LocalHostIP, 443),
 	} {
 		t.Run(target.Network.SystemString(), func(t *testing.T) {
-			ctx := session.ContextWithOutbounds(t.Context(), []*session.Outbound{{Target: target}})
+			ctx := session.ContextWithOutbound(t.Context(), &session.Outbound{Target: target})
 			opened := false
 			client := NewClient(ctx, &vless.Multiplex{MaxInnerConns: 1, XudpMaxInnerConns: 1, XudpProxyUDP443: "reject"}, "", func(context.Context) (context.Context, *buf.Link, error) {
 				opened = true
@@ -188,7 +188,7 @@ func TestClientWorkerClose(t *testing.T) {
 	worker1 := NewSession(ctx, &buf.Link{Writer: buf.Discard})
 	common.Must(pool.Admit(ctx, worker1))
 	tr1, tw1 := pipe.New(pipe.WithoutSizeLimit())
-	ctx1 := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.DomainAddress("www.example.com"), 80)}})
+	ctx1 := session.ContextWithOutbound(context.Background(), &session.Outbound{Target: net.TCPDestination(net.DomainAddress("www.example.com"), 80)})
 	child1 := NewSession(ctx1, &buf.Link{Reader: tr1, Writer: tw1})
 	common.Must(pool.Admit(ctx1, child1))
 	go fetchInput(ctx1, child1)
@@ -200,7 +200,7 @@ func TestClientWorkerClose(t *testing.T) {
 		t.Fatal("first worker did not close")
 	}
 	tr2, tw2 := pipe.New(pipe.WithoutSizeLimit())
-	ctx2 := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.DomainAddress("www.example.com"), 80)}})
+	ctx2 := session.ContextWithOutbound(context.Background(), &session.Outbound{Target: net.TCPDestination(net.DomainAddress("www.example.com"), 80)})
 	child2 := NewSession(ctx2, &buf.Link{Reader: tr2, Writer: tw2})
 	common.Must(pool.Admit(ctx2, child2))
 	go fetchInput(ctx2, child2)
@@ -224,9 +224,9 @@ func TestClientWorkerUDPSource(t *testing.T) {
 		inW.Close()
 		outR.Interrupt()
 	})
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 		Target: net.UDPDestination(net.ParseAddress("8.8.8.8"), 53),
-	}})
+	})
 	child := NewSession(ctx, &buf.Link{Reader: inR, Writer: outW})
 	if !worker.TryAdmit(ctx, child) {
 		t.Fatal("failed to dispatch")
@@ -278,5 +278,5 @@ func TestClientWorkerUDPSource(t *testing.T) {
 }
 
 func testOutboundContext() context.Context {
-	return session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.DomainAddress("www.example.com"), 80)}})
+	return session.ContextWithOutbound(context.Background(), &session.Outbound{Target: net.TCPDestination(net.DomainAddress("www.example.com"), 80)})
 }

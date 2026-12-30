@@ -30,13 +30,13 @@ func TrackedOutboundSignal(ctx context.Context, tracker TrackedRequestSignalFeed
 	return context.WithValue(ctx, trackedOutboundSignalContextKey, tracker)
 }
 
-// CurrentOutboundTag 返回当前请求上下文里最内层 outbound tag。
+// CurrentOutboundTag 返回当前请求上下文里的 outbound tag。
 func CurrentOutboundTag(ctx context.Context) string {
-	outbounds := OutboundsFromContext(ctx)
-	if len(outbounds) == 0 {
+	ob := OutboundFromContext(ctx)
+	if ob == nil {
 		return ""
 	}
-	return outbounds[len(outbounds)-1].Tag
+	return ob.Tag
 }
 
 func outboundSignalTrackerFromContext(ctx context.Context) TrackedRequestSignalFeedback {

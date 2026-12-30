@@ -56,7 +56,7 @@ func (w *errorWriter) WriteMultiBuffer(buf.MultiBuffer) error { return w.err }
 
 func TestNewRelayAwareLinkDoesNotMarkRelayOnRead(t *testing.T) {
 	tracker := newRelayTracker()
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Tag: "proxy-a"}})
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{Tag: "proxy-a"})
 	ctx = session.TrackedOutboundSignal(ctx, tracker)
 	link := newRelayAwareLink(ctx, &buf.Link{
 		Reader: &staticReader{mb: buf.MultiBuffer{buf.FromBytes([]byte("hello"))}},
@@ -75,7 +75,7 @@ func TestNewRelayAwareLinkDoesNotMarkRelayOnRead(t *testing.T) {
 
 func TestRelayAwareWriterMarksRelayEstablishedOnWrite(t *testing.T) {
 	tracker := newRelayTracker()
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Tag: "proxy-a"}})
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{Tag: "proxy-a"})
 	ctx = session.TrackedOutboundSignal(ctx, tracker)
 	writer := &relayAwareWriter{ctx: ctx, writer: &discardWriter{}}
 	if err := writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("hello"))}); err != nil {
@@ -91,7 +91,7 @@ func TestRelayAwareWriterMarksRelayEstablishedOnWrite(t *testing.T) {
 
 func TestRelayAwareWriterDoesNotMarkRelayOnWriteFailure(t *testing.T) {
 	tracker := newRelayTracker()
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Tag: "proxy-a"}})
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{Tag: "proxy-a"})
 	ctx = session.TrackedOutboundSignal(ctx, tracker)
 	writeErr := errors.New("write failed")
 	writer := &relayAwareWriter{ctx: ctx, writer: &errorWriter{err: writeErr}}

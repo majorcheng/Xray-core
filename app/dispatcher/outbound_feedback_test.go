@@ -26,7 +26,7 @@ func (c *captureObservatory) ReportOutboundSignal(signal *extension.OutboundSign
 
 func TestNewOutboundDispatchContextReportsSignal(t *testing.T) {
 	obs := &captureObservatory{}
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Tag: "proxy-a"}})
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{Tag: "proxy-a"})
 	ctx = newOutboundDispatchContext(ctx, obs, "proxy-a")
 	session.SubmitOutboundSignalToOriginator(ctx, &extension.OutboundSignal{Kind: extension.OutboundSignalDialFailure, Reason: "boom"})
 	if len(obs.signals) != 1 {
@@ -49,9 +49,9 @@ func TestNewOutboundDispatchContextWithoutReporterKeepsContext(t *testing.T) {
 
 func TestOutboundDispatchTrackerKeepsDialerProxyHopsIndependent(t *testing.T) {
 	obs := &captureObservatory{}
-	outerCtx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Tag: "outer"}})
+	outerCtx := session.ContextWithOutbound(context.Background(), &session.Outbound{Tag: "outer"})
 	ctx := newOutboundDispatchContext(outerCtx, obs, "outer")
-	innerCtx := session.ContextWithOutbounds(ctx, []*session.Outbound{{Tag: "outer"}, {Tag: "inner"}})
+	innerCtx := session.ContextWithOutbound(ctx, &session.Outbound{Tag: "inner"})
 
 	session.NoteOutboundRelayEstablished(innerCtx)
 	if !session.OutboundRelayEstablished(innerCtx) {
@@ -75,9 +75,9 @@ func TestOutboundDispatchTrackerKeepsDialerProxyHopsIndependent(t *testing.T) {
 
 func TestOuterHopFailureIsNotSuppressedByInnerRelay(t *testing.T) {
 	obs := &captureObservatory{}
-	outerCtx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Tag: "outer"}})
+	outerCtx := session.ContextWithOutbound(context.Background(), &session.Outbound{Tag: "outer"})
 	ctx := newOutboundDispatchContext(outerCtx, obs, "outer")
-	innerCtx := session.ContextWithOutbounds(ctx, []*session.Outbound{{Tag: "outer"}, {Tag: "inner"}})
+	innerCtx := session.ContextWithOutbound(ctx, &session.Outbound{Tag: "inner"})
 
 	session.NoteOutboundRelayEstablished(innerCtx)
 	session.SubmitOutboundPreRelayProxyFailureToOriginator(ctx, errors.New("outer handshake failed"))
@@ -91,7 +91,7 @@ func TestOuterHopFailureIsNotSuppressedByInnerRelay(t *testing.T) {
 
 func TestNewOutboundDispatchContextSkipsProbeContext(t *testing.T) {
 	obs := &captureObservatory{}
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Tag: "proxy-a"}})
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{Tag: "proxy-a"})
 	ctx = extension.WithProbeContext(ctx)
 	got := newOutboundDispatchContext(ctx, obs, "proxy-a")
 	session.SubmitOutboundSignalToOriginator(got, &extension.OutboundSignal{Kind: extension.OutboundSignalDialFailure, Reason: "probe"})

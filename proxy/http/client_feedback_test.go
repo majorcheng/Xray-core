@@ -24,10 +24,10 @@ func (c *captureSignalTracker) SubmitOutboundSignal(signal *extension.OutboundSi
 
 func newTrackedHTTPOutboundContext(dest v2net.Destination) (context.Context, *captureSignalTracker) {
 	tracker := &captureSignalTracker{}
-	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+	ctx := session.ContextWithOutbound(context.Background(), &session.Outbound{
 		Tag:    "out_hb_https",
 		Target: dest,
-	}})
+	})
 	ctx = session.TrackedOutboundSignal(ctx, tracker)
 	return ctx, tracker
 }
