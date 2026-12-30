@@ -16,6 +16,7 @@
 - `common/session/outbound_signal.go`：`CurrentOutboundTag` 改用 `OutboundFromContext(ctx)`，与 `transport/internet/dialer.go::redirect` 的单值子 context 覆写保持一致，多跳 `dialerProxy` relay 隔离语义不变。
 - 本仓定制测试适配：`app/dispatcher/outbound_feedback_test.go`（6 处）、`app/proxyman/outbound/relay_state_test.go`（3 处）、`proxy/http/client_feedback_test.go`（1 处）及 `proxy/vless/multiplex/client_test.go` 的 `TestClientFreshQualityProbeBypassesMultiplex`（1 处）全部迁移至 `session.ContextWithOutbound`。
 - 自动合并核对：`app/dispatcher/default.go`、`app/proxyman/outbound/handler.go`、`common/session/context.go`、`common/session/session.go`、`proxy/freedom/freedom.go`、`proxy/freedom/freedom_test.go`、`proxy/http/client.go`、`proxy/vless/inbound/inbound.go`、`proxy/vless/multiplex/client.go`、`proxy/vless/outbound/outbound.go`、`transport/internet/dialer.go` 均保留本仓全部定制逻辑并与上游改动共存。
+- 伴随修复提交：`8fa1d683`，在 `app/router/config.go::(*RoutingRule).BuildCondition` 补回早先合流遗漏的 `LocalOs` 匹配分支（`NewLocalOSMatcher(rr.LocalOs)`）。
 - 相对新基线 `dac0d69e` 的本地补丁集（更新本记录前）为 116 个文件（+13269/-508）。
 
 ### 验证记录
@@ -24,14 +25,13 @@
 
 - 构建、格式与生成文件：`go build ./...`、`go test -run '^$' ./...`、`go run ./infra/vformat/main.go -mode check -pwd ./`、`go run ./infra/vprotogen -mode check -pwd ./`、`git diff --cached --check` 及 `go.mod`/`go.sum` 一致性核对全部通过。
 - 上游受影响包 `-race`：`./common/http2/... ./common/buf ./common/session ./app/dispatcher ./app/proxyman/inbound`、`./app/proxyman/outbound -skip '^TestTagsCache$'`（含新增 `TestDialerProxySession` 与本仓 `TestOutboundQualityManagerLifecycle`/`TestRelayAware*`）、`./transport/internet/grpc/... ./transport/internet/masque/... ./transport/internet/finalmask/turn`、`./transport/internet -run 'TestPacketConnReadWrite'`、`./proxy ./proxy/dns ./proxy/dokodemo ./proxy/freedom ./proxy/http ./proxy/hysteria/... ./proxy/loopback ./proxy/masque/... ./proxy/shadowsocks ./proxy/shadowsocks_2022 ./proxy/socks ./proxy/trojan ./proxy/tun ./proxy/vless/... ./proxy/vmess/... ./proxy/wireguard` 全部通过。
-- 路由与本仓核心定制包 `-race`：`./app/router -skip '^(TestChinaSites|TestLocalOSRule)$'`（含 `TestChampion*`、`TestReloadRules*`、`TestObservatoryOverlay*` 等）、`./app/observatory/... ./app/metrics ./app/router/command ./common/log ./core ./main/... ./infra/conf/... ./transport/internet/reality`、`./transport/internet/splithttp -run 'Test(QUICQuality|StreamQuality|BrowserOfFingerprint)'` 全部通过；`./transport/internet/splithttp -skip '^Test_Dial_DownloadSettingsWithoutAddress$'` 非 `-race` 功能测试全部通过。
+- 路由与本仓核心定制包 `-race`：`./app/router -skip '^TestChinaSites$'`（含 `TestLocalOSRule`、`TestChampion*`、`TestReloadRules*`、`TestObservatoryOverlay*` 等）、`./app/observatory/... ./app/metrics ./app/router/command ./common/log ./core ./main/... ./infra/conf/... ./transport/internet/reality`、`./transport/internet/splithttp -run 'Test(QUICQuality|StreamQuality|BrowserOfFingerprint)'` 全部通过；`./transport/internet/splithttp -skip '^Test_Dial_DownloadSettingsWithoutAddress$'` 非 `-race` 功能测试全部通过。
 - 场景测试：`./testing/scenarios -run '^(TestGRPC|TestGRPCMultiMode|TestMasque|TestDialerProxy$|TestVMessGCMMux$|TestVless$|TestVlessTls$|TestVlessXtlsVision$|TestVlessXtlsVisionReality$|TestReverseProxy$|TestHTTPConnectMethod$|TestHTTPOutboundServerFirst$|TestBlackhole$|TestDokodemoTCP$)'` 全部通过。
 - `go vet`：检查上游涉及包与本仓改动包，仅存在基线既有告警（`proxy/vmess/encoding/commands.go` 不可达代码、`proxy/masque/client.go` `XmuxConfig` copylocks），无新增告警。
 
 ### 已确认的验证限制
 
 - `TestTagsCache` 与 `Test_Dial_DownloadSettingsWithoutAddress` 为基线既有跳过项；`app/router::TestChinaSites` 依赖本机未放置的 `resources/geosite.dat`。
-- `app/router::TestLocalOSRule` 在合流前基线 `2f70f035` 上即已复现失败（当前本仓 `app/router/config.go` 未接入 `LocalOs` 匹配，属早先合流遗留，非本次引入）。
 - `transport/internet/splithttp` 中使用动态 TLS 证书监听的测试（`Test_ListenXHAndDial_QUIC`、`Test_ListenXHAndDial_TLS`、`Test_ListenXHAndDial_H2UpH3Down`、`Test_UplinkHTTPMethodOptions/tls/packet-up`）在 Linux `-race` 下命中 `DEBUG.md` 已记录的 `transport/internet/tls/config.go:256` 证书 OCSP 刷新既有数据竞争，非 `-race` 功能测试均已通过。
 - 未运行依赖 `resources/geoip.dat`/`geosite.dat` 的测试、跨平台编译、根目录 `./xray` 重建或远端生产部署验证。
 
@@ -39,7 +39,7 @@
 - [x] 隔离 worktree 解决 `testing/mocks/proxy.go` 冲突并完成 5 个文件 12 处 `ContextWithOutbound` 适配
 - [x] 完成构建、格式、`vprotogen`、`go vet`、上游/本仓 `-race` 与场景测试验证
 - [x] 合流提交并快进本地主工作树 `main`
-- [ ] 推送 `origin/main`（等待用户确认后执行）
+- [x] 补回 `app/router/config.go` 的 `LocalOs` 分支并推送 `origin/main`
 
 ## 2026-12-28 跟进上游 `cfae0322`
 
