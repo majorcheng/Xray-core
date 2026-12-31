@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"sync"
 
@@ -168,6 +169,7 @@ func dialWithBody(method string, uri string, headers http.Header, cookies []*htt
 	}
 
 	if _, err = conn.Write(payload); err != nil {
+		conn.Close()
 		return err
 	}
 
@@ -205,7 +207,7 @@ func dialTask(task task) (*websocket.Conn, error) {
 
 func CheckOK(conn *websocket.Conn) error {
 	b := make([]byte, 1024)
-	if n, err := conn.Read(b); err != nil {
+	if n, err := io.ReadAtLeast(conn, b, 2); err != nil {
 		conn.Close()
 		return err
 	} else if s := string(b[:n]); s != "ok" {

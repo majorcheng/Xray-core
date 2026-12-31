@@ -274,14 +274,12 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 				}
 				times := 1
 				if !first {
-					//times = int(crypto.RandBetween(config.SpiderY[4], config.SpiderY[5]))
 					times = int(randRange(config.SpiderY[4], config.SpiderY[5]))
 				}
 				for j := 0; j < times; j++ {
 					if !first && j == 0 {
 						req.Header.Set("Referer", firstURL)
 					}
-					//req.AddCookie(&http.Cookie{Name: "padding", Value: strings.Repeat("0", int(crypto.RandBetween(config.SpiderY[0], config.SpiderY[1])))})
 					req.AddCookie(&http.Cookie{Name: "padding", Value: strings.Repeat("0", int(randRange(config.SpiderY[0], config.SpiderY[1])))})
 					if resp, err = client.Do(req); err != nil {
 						break
@@ -306,20 +304,17 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 					}
 					maps.Unlock()
 					if !first {
-						//time.Sleep(time.Duration(crypto.RandBetween(config.SpiderY[6], config.SpiderY[7])) * time.Millisecond) // interval
 						time.Sleep(time.Duration(randRange(config.SpiderY[6], config.SpiderY[7])) * time.Millisecond) // interval
 					}
 				}
 			}
 			get(true)
-			//concurrency := int(crypto.RandBetween(config.SpiderY[2], config.SpiderY[3]))
 			concurrency := int(randRange(config.SpiderY[2], config.SpiderY[3]))
 			for i := 0; i < concurrency; i++ {
 				go get(false)
 			}
 			// Do not close the connection
 		}()
-		//time.Sleep(time.Duration(crypto.RandBetween(config.SpiderY[8], config.SpiderY[9])) * time.Millisecond) // return
 		time.Sleep(time.Duration(randRange(config.SpiderY[8], config.SpiderY[9])) * time.Millisecond) // return
 		return nil, errors.New("REALITY: processed invalid connection")
 	}
@@ -337,7 +332,6 @@ var maps struct {
 }
 
 func getPathLocked(paths map[string]struct{}) string {
-	//stopAt := int(crypto.RandBetween(0, int64(len(paths)-1)))
 	if len(paths) == 0 {
 		return "/"
 	}

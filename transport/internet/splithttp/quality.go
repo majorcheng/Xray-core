@@ -191,6 +191,10 @@ func (c *streamQualityConn) noteIOError(err error) {
 	c.errMu.Unlock()
 }
 
+func (c *streamQualityConn) NoteTransportError(err error) {
+	c.noteIOError(err)
+}
+
 func (c *streamQualityConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	c.noteIOError(err)

@@ -2,6 +2,7 @@ package tsudoku
 
 import (
 	"errors"
+	"io"
 	"net"
 	"sync"
 )
@@ -105,6 +106,9 @@ func (c *tcpConn) Read(p []byte) (int, error) {
 		n, err := c.Read(b[:])
 		k := copy(p, b[:n])
 		c.extra = append(c.extra[:0], b[k:n]...)
+		if k < n && err == io.EOF {
+			err = nil
+		}
 		return k, err
 	}
 	for {

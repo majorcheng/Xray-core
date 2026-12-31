@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/xtls/xray-core/app/proxyman/outbound"
@@ -98,4 +99,82 @@ func TestTunnelHeadersOfFingerprint(t *testing.T) {
 			t.Errorf("fingerprint %q, headers %v: User-Agent %q", c.fingerprint, c.header, ua)
 		}
 	}
+}
+
+func TestH2TunnelFirefoxKeepAlive(t *testing.T) {
+	ct, _ := cert.MustGenerate(nil, cert.CommonName("localhost"))
+	pair, err := gotls.X509KeyPair(ct.ToPEM())
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		client, server := gonet.Pipe()
+		c := &Client{parent: &outbound.Handler{
+			StreamSettings: &internet.MemoryStreamConfig{SecuritySettings: &tls.Config{Fingerprint: "firefox"}},
+			Transport: dialerFunc(func(context.Context, net.Destination) (stat.Connection, error) {
+				return tls.Client(client, &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}}), nil
+			}),
+		}}
+		defer c.Close()
+
+		tunnelDone, errCh := make(chan gonet.Conn, 1), make(chan error, 1)
+		go func() {
+			tc, err := c.setUpHTTPTunnel(context.Background(), net.TCPDestination(net.LocalHostIP, 443), "example.com:443", nil, nil, nil)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			tunnelDone <- tc
+		}()
+		conn := gotls.Server(server, &gotls.Config{Certificates: []gotls.Certificate{pair}, NextProtos: []string{"h2"}})
+		defer conn.Close()
+		if _, err := io.ReadFull(conn, make([]byte, len(http2.ClientPreface))); err != nil {
+			t.Fatal(err)
+		}
+		fr := http2.NewFramer(conn, conn)
+		var connectStream uint32
+		for connectStream == 0 {
+			f, err := fr.ReadFrame()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h, ok := f.(*http2.HeadersFrame); ok {
+				connectStream = h.StreamID
+			}
+		}
+		if err := fr.WriteSettings(); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			f, err := fr.ReadFrame()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s, ok := f.(*http2.SettingsFrame); ok && s.IsAck() {
+				break
+			}
+		}
+		if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: connectStream, BlockFragment: []byte{0x88}, EndHeaders: true}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-errCh:
+			t.Fatalf("setUpHTTPTunnel failed: %v", err)
+		case tc := <-tunnelDone:
+			defer tc.Close()
+		}
+		start := time.Now()
+		for {
+			f, err := fr.ReadFrame()
+			if err != nil {
+				t.Fatalf("ReadFrame before keepalive ping: %v", err)
+			}
+			if pf, ok := f.(*http2.PingFrame); ok && !pf.IsAck() {
+				if elapsed := time.Since(start); elapsed < net.FirefoxH2KeepAlivePeriod {
+					t.Fatalf("keepalive ping arrived early: %v < %v", elapsed, net.FirefoxH2KeepAlivePeriod)
+				}
+				return
+			}
+		}
+	})
 }

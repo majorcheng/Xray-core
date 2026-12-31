@@ -3,6 +3,7 @@ package tsudoku
 import (
 	"bytes"
 	"context"
+	"io"
 	"math/rand/v2"
 	gonet "net"
 	"testing"
@@ -147,6 +148,53 @@ func TestTCPConnServerFirst(t *testing.T) {
 	client, server := pipePair(t, cfg)
 	roundTrip(t, server, client, randomPayload(300))
 	roundTrip(t, client, server, randomPayload(300))
+}
+
+// TestTCPConnSmallBufferReadAtEOF verifies that small reads (<64B) do not drop
+// buffered plaintext in c.extra when the underlying Read returns final bytes with io.EOF.
+func TestTCPConnSmallBufferReadAtEOF(t *testing.T) {
+	cfg := &Config{Key: testKey("small-eof")}
+	wire := &eofBufferConn{}
+	client, server := wrapPair(t, cfg, wire, wire)
+	want := randomPayload(handshakeBytes + 37)
+	if _, err := client.Write(want); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	var got []byte
+	buf7 := make([]byte, 7)
+	for {
+		n, err := server.Read(buf7)
+		if n > 0 {
+			got = append(got, buf7[:n]...)
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("short read at EOF truncated plaintext: got %d bytes, want %d bytes", len(got), len(want))
+	}
+}
+
+type eofBufferConn struct {
+	gonet.Conn
+	buf bytes.Buffer
+}
+
+func (c *eofBufferConn) Write(p []byte) (int, error) { return c.buf.Write(p) }
+
+func (c *eofBufferConn) Read(p []byte) (int, error) {
+	if c.buf.Len() == 0 {
+		return 0, io.EOF
+	}
+	n, _ := c.buf.Read(p)
+	if c.buf.Len() == 0 {
+		return n, io.EOF
+	}
+	return n, nil
 }
 
 // TestTCPConnShortFirstWrites splits the handshake phase into writes of one

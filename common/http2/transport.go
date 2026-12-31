@@ -931,6 +931,7 @@ func (cc *ClientConn) goAwayAndClose(code ErrCode) {
 // err is sent to streams.
 func (cc *ClientConn) closeForError(err error) {
 	cc.mu.Lock()
+	firstErr := cc.closeErr == nil && !cc.closedOnIdle
 	cc.closed = true
 	if cc.closeErr == nil {
 		cc.closeErr = err
@@ -940,6 +941,11 @@ func (cc *ClientConn) closeForError(err error) {
 	}
 	cc.cond.Broadcast()
 	cc.mu.Unlock()
+	if firstErr && err != nil && err != errClientConnForceClosed {
+		if n, ok := cc.tconn.(interface{ NoteTransportError(error) }); ok {
+			n.NoteTransportError(err)
+		}
+	}
 	cc.closeConn()
 }
 

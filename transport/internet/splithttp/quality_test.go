@@ -8,12 +8,15 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 	"github.com/xtls/xray-core/app/observatory/extension"
+	"github.com/xtls/xray-core/common/http2"
 	v2net "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/common/serial"
@@ -255,6 +258,105 @@ func TestStreamQualityConnLifecycleAndErrors(t *testing.T) {
 			t.Fatalf("abnormal read error did not report failure: %+v", closed)
 		}
 	})
+
+	t.Run("h2 lost ping reports failure", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			events, tr, serverRaw := startStreamQualityH2(t)
+			doneReq := make(chan error, 1)
+			go func() {
+				req, _ := http.NewRequest("GET", "https://example.com/", nil)
+				resp, err := tr.RoundTrip(req)
+				if err != nil {
+					doneReq <- err
+					return
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				time.Sleep(15 * time.Second)
+				req2, _ := http.NewRequest("GET", "https://example.com/2", nil)
+				_, err = tr.RoundTrip(req2)
+				doneReq <- err
+			}()
+			serveFirstH2Response(t, serverRaw)
+			go io.Copy(io.Discard, serverRaw)
+			if err := <-doneReq; err == nil {
+				t.Fatal("expected second request to fail on lost ping")
+			}
+			closed := waitStreamQualityClosed(events)
+			if !closed.Failed || !strings.Contains(closed.Reason, "client connection lost") {
+				t.Fatalf("lost ping did not report failure: %+v", closed)
+			}
+		})
+	})
+
+	t.Run("h2 explicit close does not report failure", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			events, tr, serverRaw := startStreamQualityH2(t)
+			doneReq := make(chan error, 1)
+			go func() {
+				req, _ := http.NewRequest("GET", "https://example.com/", nil)
+				resp, err := tr.RoundTrip(req)
+				if err != nil {
+					doneReq <- err
+					return
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				doneReq <- nil
+			}()
+			serveFirstH2Response(t, serverRaw)
+			go io.Copy(io.Discard, serverRaw)
+			if err := <-doneReq; err != nil {
+				t.Fatalf("first request failed: %v", err)
+			}
+			tr.CloseIdleConnections()
+			if closed := waitStreamQualityClosed(events); closed.Failed {
+				t.Fatalf("explicit close reported failure: %+v", closed)
+			}
+		})
+	})
+}
+
+func startStreamQualityH2(t *testing.T) (quicQualityEvents, *http2.Transport, net.Conn) {
+	t.Helper()
+	events := make(quicQualityEvents, 8)
+	clientRaw, serverRaw := net.Pipe()
+	t.Cleanup(func() { _ = serverRaw.Close() })
+	conn, err := dialStreamWithQuality(context.Background(), events, func(context.Context) (net.Conn, error) {
+		return clientRaw, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := &http2.Transport{
+		Browser: http2.Chromium,
+		DialTLSContext: func(context.Context, string, string, *gotls.Config) (net.Conn, error) {
+			return conn, nil
+		},
+	}
+	return events, tr, serverRaw
+}
+
+func serveFirstH2Response(t *testing.T, serverRaw net.Conn) {
+	t.Helper()
+	if _, err := io.ReadFull(serverRaw, make([]byte, len(http2.ClientPreface))); err != nil {
+		t.Fatal(err)
+	}
+	fr := http2.NewFramer(serverRaw, serverRaw)
+	for range 3 { // SETTINGS, WINDOW_UPDATE, HEADERS
+		if _, err := fr.ReadFrame(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = fr.WriteSettings()
+	_, _ = fr.ReadFrame() // SETTINGS ACK
+	_ = fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: []byte{0x88}, EndHeaders: true, EndStream: true})
+}
+
+func waitStreamQualityClosed(events quicQualityEvents) extension.TransportQualityEvent {
+	<-events // started
+	<-events // handshake
+	return <-events
 }
 
 func TestWaitReadCloserFailPropagatesRealError(t *testing.T) {
