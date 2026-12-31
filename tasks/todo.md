@@ -1,5 +1,44 @@
 # 任务清单
 
+## 2026-12-31 跟进上游 `b1ed35bd` / `v26.12.31`
+
+- 目标：将官方 `XTLS/Xray-core` `main` 同步到 `b1ed35bdafa1625a8764fe8df95009fc66df0841`（精确标签 `v26.12.31`，相对共同基线 `dac0d69e` 新增 12 个提交），同步更新版本号至 `26.12.31`，并保留本仓 Champion、Observatory、XHTTP 流质量观测、HTTP/REALITY/reload 与 `-pidfile` 等全部定制能力。
+- 基线：本地 `main` 与 `origin/main` 均为 `d89b2238`；共同基线 `dac0d69e`；上游新增 12 个提交、85 个文件（+7193/-2547）。
+- 上游范围：Finalmask 新增 TCP/UDP `tsudoku` 并移除 `sudoku`（`fcb1f685` / `#7531`）；WireGuard 与 MASQUE 出站在 sniffing 后修正 UDP 响应源地址（`d58322b5` / `#7823`）；`common/uuid.ParseString` 支持 `:abcd` 四位十六进制后缀覆盖 `vlessRoute`（`15d4c841` / `#7817`）；`common/http2` Chromium 拟态改为静默超 10s 后随下一帧发送 `prefacePing` 并按 5s 延迟补发小窗口 `WINDOW_UPDATE`，`common/net` 移除 `ChromeH2KeepAlivePeriod`、新增 `SafariH2KeepAlivePeriod = 45s`，`tls.BrowserKeepAlivePeriod` 按浏览器返回保活周期，`grpc` 默认 `ReadIdleTimeout = -1`，`splithttp`/`masque` 保留负数 `ReadIdleTimeout` 语义（`8f054468` / `#7832`）；新增纯 Go `common/websocket` 替换 `gorilla/websocket`，从 `go.mod`/`go.sum` 移除 `github.com/gorilla/websocket v1.5.3`，`common/utils/browser.go` 与 `httpupgrade` 区分 `ws`/`wss` 伪装请求头（`1b02833e` / `#7835`）；XDRIVE Google Drive 后端修复（`2d8cff74` / `#7836`）；新增纯 Go `common/dbwire`（PostgreSQL/MySQL/SCRAM/Redis），XDRIVE 新增 `"db"` 服务、统一 `endpoint` 并在 DB/S3 使用 WAL 游标（`8aedd6d4` / `#7811`）；`ProcessNameMatcher` 对 `ErrProcessNotFound` 降为 Info 日志并修正拼写（`c02d6ac5` / `#7840`）；3 笔 `README.md` 链接更新（`62e469ec`、`d7ddd17c`、`d7ba5526`）；版本提交 `v26.12.31`（`b1ed35bd`）将 `common/version/version.go` 从 `26.12.22` 更新至 `26.12.31`。
+- 兼容性与部署影响：`go.mod`/`go.sum` 移除 `github.com/gorilla/websocket v1.5.3`，无新增外部依赖，无既有自用配置契约破坏。
+- 隔离目录：`/tmp/xray-core-upstream-sync-20261231-b1ed35bd`（detached worktree，合入后已移除）。
+- 冲突预判：`git merge-tree --write-tree` 预测 0 处文本冲突，交集文件 3 个（`infra/conf/transport_method.go`、`infra/conf/transport_test.go`、`transport/internet/splithttp/dialer.go`）；实际一致。
+
+### 合流与兼容处理
+
+- 合并提交：`b8629b24`，父提交为本地 `d89b2238` 与官方 `b1ed35bd`（`v26.12.31`），零文本冲突自动合入全部 85 个文件。
+- 交集文件定制核验：`infra/conf/transport_method.go` 保留 `SplitHTTPConfig.Build()` 本仓默认 XMux（`maxConcurrency=8..16`、`hMaxRequestTimes=600..900`、`hMaxReusableSecs=2400..3200`）并与上游 `XDriveConfig` 共存；`infra/conf/transport_test.go` 同时保留本仓 `TestTLSConfigAllowInsecure`、`TestSplitHTTPConfigDefaultXmux` 与上游 `TestXDrive*`；`transport/internet/splithttp/dialer.go` 保留 `dialStreamWithQuality`、`beginQUICQuality`/`quality.track`、`IsFreshQualityProbe`、`DownloadSettings.OutboundQuality` 与 `WaitReadCloser.Fail` 定制并合入上游 `ReadIdleTimeout: keepAlivePeriod`。
+- 符号与依赖核验：全仓 `git grep` 确认无遗留 `gorilla/websocket`、`finalmask/sudoku`、`ChromeH2KeepAlivePeriod` 或 `26.12.22` 代码引用；`go.mod`/`go.sum` 及 `transport/internet/finalmask/tsudoku/`、`transport/internet/xdrive/config.{proto,pb.go}` 与上游 `b1ed35bd` 完全一致。
+- 相对新基线 `b1ed35bd` 的本地补丁集（更新本记录前）为 116 个文件（+13310/-504）。
+
+### 验证记录
+
+环境：Linux linux/amd64、Go 1.27.5；使用 `-count=1`。
+
+- 版本号核验：`go run ./main version` 输出 `Xray 26.12.31 (Xray, Penetrates Everything.) Custom (go1.27.5 linux/amd64)`；本地已拉取官方 `v26.12.31` tag（指向 `b1ed35bd`），未改写其指向，`origin` 当前无任何 tag。
+- 构建、格式与生成文件：`go build ./...`、`go test -run '^$' ./...`、`go run ./infra/vformat/main.go -mode check -pwd ./`、`go run ./infra/vprotogen -mode check -pwd ./` 与 `git diff --cached --check` 全部通过。
+- 上游受影响包 `-race`：`./common/version ./common/uuid ./common/utils ./common/net ./common/http2/... ./common/websocket/... ./common/dbwire/... ./infra/conf/... ./proxy/masque/... ./proxy/wireguard ./transport/internet ./transport/internet/finalmask/tsudoku/... ./transport/internet/grpc/... ./transport/internet/masque/...`、`./app/dns -run 'Test(DoH|Local|Hosts|Fake|New)'`、`./transport/internet/tls -skip '^TestECHDial'`、`./transport/internet/xdrive -skip '^TestLive'`、`./transport/internet/websocket` 与 `./transport/internet/httpupgrade`（跳过动态证书 OCSP 竞态用例 `Test_listen(WS|HTTPUpgrade)AndDial_TLS`）全部通过；`./transport/internet/websocket` 与 `./transport/internet/httpupgrade` 全包非 `-race` 功能测试全部通过。
+- 本仓核心定制包 `-race`：`./common/session ./common/log ./app/dispatcher ./app/observatory/... ./app/metrics ./app/router/command ./core ./main/... ./proxy/freedom ./proxy/http ./proxy/vless/... ./transport/internet/reality`、`./app/proxyman/outbound -skip '^TestTagsCache$'`、`./app/router -skip '^TestChinaSites$'`、`./transport/internet/splithttp -run 'Test(QUICQuality|StreamQuality|BrowserOfFingerprint)'` 全部通过；`./transport/internet/splithttp -skip '^Test_Dial_DownloadSettingsWithoutAddress$'` 非 `-race` 功能测试全部通过。
+- 场景测试：`./testing/scenarios -race -run '^(TestTsudokuFinalmask|TestTLSOverWebSocket$|TestHTTPConnectionHeader$|TestWireguard$|TestMasque|TestGRPC|TestVless$|TestVlessTls$|TestVlessXtlsVision$|TestVlessXtlsVisionReality$|TestReverseProxy$|TestHTTPConnectMethod$|TestHTTPOutboundServerFirst$)'` 全部通过。
+- `go vet`：检查上游涉及包与本仓交集包，仅存在基线既有告警（`transport/internet/splithttp` 与 `proxy/masque/client.go` 的 `XmuxConfig` copylocks、`app/router/command/command.go:128` context cancel 丢弃、`transport/internet/finalmask_tcp_test.go:30` 非测试 goroutine `Fatal`），无新增告警。
+
+### 已确认的验证限制
+
+- `TestTagsCache`、`Test_Dial_DownloadSettingsWithoutAddress`、`TestECHDial*` 与 `TestLive*` 为基线既有或依赖公网的跳过项；`app/router::TestChinaSites` 依赖本机未放置的 `resources/geosite.dat`。
+- Linux `-race` 下，`transport/internet/splithttp` 动态证书测试及 `transport/internet/websocket::Test_listenWSAndDial_TLS`、`transport/internet/httpupgrade::Test_listenHTTPUpgradeAndDial_TLS` 均命中 `DEBUG.md` 已记录的 `transport/internet/tls/config.go:256` OCSP 刷新既有数据竞争；三者全包非 `-race` 功能测试及 `testing/scenarios::TestTLSOverWebSocket` 的 `-race` 测试均已通过。
+- 未运行依赖 `resources/geoip.dat`/`geosite.dat` 的测试、跨平台编译、根目录 `./xray` 重建或远端生产部署验证。
+
+- [x] 拉取远端与官方 `v26.12.31` 标签，核对 `dac0d69e..b1ed35bd` 增量、冲突预判与全仓移除符号
+- [x] 隔离 worktree 无冲突合流 `b1ed35bd`（`v26.12.31`）并核验 3 个交集文件定制完整保留
+- [x] 完成版本号、构建、格式、`vprotogen`、`go vet`、上游/本仓 `-race` 与场景测试验证
+- [x] 合流提交并快进本地主工作树 `main`
+- [ ] 推送 `origin/main`（等待用户确认后执行）
+
 ## 2026-12-30 跟进上游 `dac0d69e`
 
 - 目标：将官方 `XTLS/Xray-core` `main` 同步到 `dac0d69edc436879022a4ac48f5bbde9d850d127`（相对共同基线 `cfae0322` 新增 5 个提交），保留本仓 Champion、Observatory、XHTTP 流质量观测、HTTP/REALITY/reload 与 `-pidfile` 等全部定制能力。
